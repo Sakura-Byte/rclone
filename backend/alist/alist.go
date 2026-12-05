@@ -1,4 +1,4 @@
-// Package alist implements an rclone backend for AList
+// Package alist implements an rclone backend for AList and OpenList
 package alist
 
 import (
@@ -7,14 +7,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"path"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -30,9 +33,10 @@ import (
 )
 
 const (
-	defaultPacerMinSleep = fs.Duration(50 * time.Millisecond)
-	maxSleep             = fs.Duration(2 * time.Second)
-	decayConstant        = 2 // bigger for slower decay, exponential
+	defaultPacerMinSleep   = fs.Duration(50 * time.Millisecond)
+	maxSleep               = fs.Duration(2 * time.Second)
+	decayConstant          = 2 // bigger for slower decay, exponential
+	defaultHashMemoryLimit = 16 * fs.Mebi
 	// API endpoint constants.
 	apiLogin  = "/api/auth/login/hash"
 	apiList   = "/api/fs/list"
@@ -41,12 +45,17 @@ const (
 	apiRemove = "/api/fs/remove"
 	apiGet    = "/api/fs/get"
 	apiMe     = "/api/me"
+	apiRename = "/api/fs/rename"
+	apiMove   = "/api/fs/move"
+	apiCopy   = "/api/fs/copy"
+	apiLink   = "/api/fs/link"
 )
 
 func init() {
 	fs.Register(&fs.RegInfo{
 		Name:        "alist",
-		Description: "AList",
+		Aliases:     []string{"openlist"},
+		Description: "AList / OpenList",
 		NewFs:       NewFs,
 		Options: []fs.Option{
 			{
@@ -112,35 +121,88 @@ func init() {
 				Advanced: true,
 				Default:  "",
 			},
+			{
+				Name:       "token",
+				Help:       "Static OpenList / AList API JWT token (skips username/password login if set)",
+				IsPassword: true,
+				Advanced:   true,
+			},
+			{
+				Name:    "direct_upload",
+				Help:    "Direct upload mode to bypass OpenList server bandwidth (auto, only, off)",
+				Default: "auto",
+				Examples: []fs.OptionExample{
+					{
+						Value: "auto",
+						Help:  "Use direct upload when supported, otherwise fall back to server upload",
+					},
+					{
+						Value: "only",
+						Help:  "Require direct upload; fail instead of sending bytes through the OpenList server",
+					},
+					{
+						Value: "off",
+						Help:  "Disable direct upload and always upload through the OpenList server",
+					},
+				},
+			},
+			{
+				Name:     "upload_concurrency",
+				Help:     "Concurrency for direct multipart and MEGA chunk uploads",
+				Default:  4,
+				Advanced: true,
+			},
+			{
+				Name:     "hash_memory_limit",
+				Help:     "Max file size to buffer in memory when probing non-seekable streams before spilling to temp file",
+				Default:  defaultHashMemoryLimit,
+				Advanced: true,
+			},
+			{
+				Name:     "no_buffer",
+				Help:     "Disable buffering non-seekable streams for direct upload hash/range probes",
+				Default:  false,
+				Advanced: true,
+			},
+			{
+				Name:     "use_link_api",
+				Help:     "Use admin /api/fs/link endpoint to resolve direct download URLs when available",
+				Default:  false,
+				Advanced: true,
+			},
 		},
 	})
 }
 
 // Options defines the configuration for this backend.
 type Options struct {
-	URL           string      `config:"url"`
-	Username      string      `config:"username"`
-	Password      string      `config:"password"`
-	PacerMinSleep fs.Duration `config:"pacer_min_sleep"`
-	OTPCode       string      `config:"otp_code"`
-	MetaPass      string      `config:"meta_pass"`
-	RootPath      string      `config:"root_path"`
-	CfServer      string      `config:"cf_server"`
-	UserAgent     string      `config:"user_agent"`
+	URL               string        `config:"url"`
+	Username          string        `config:"username"`
+	Password          string        `config:"password"`
+	Token             string        `config:"token"`
+	PacerMinSleep     fs.Duration   `config:"pacer_min_sleep"`
+	OTPCode           string        `config:"otp_code"`
+	MetaPass          string        `config:"meta_pass"`
+	RootPath          string        `config:"root_path"`
+	CfServer          string        `config:"cf_server"`
+	UserAgent         string        `config:"user_agent"`
+	DirectUpload      string        `config:"direct_upload"`
+	UploadConcurrency int           `config:"upload_concurrency"`
+	HashMemoryLimit   fs.SizeSuffix `config:"hash_memory_limit"`
+	NoBuffer          bool          `config:"no_buffer"`
+	UseLinkAPI        bool          `config:"use_link_api"`
 }
 
-// Fs represents a remote AList server.
+// Fs represents a remote AList / OpenList server.
 type Fs struct {
-	name            string
-	root            string
-	opt             Options
-	features        *fs.Features
-	token           string
-	tokenMu         sync.Mutex
-	srv             *rest.Client
-	pacer           *fs.Pacer
-	fileListCacheMu sync.Mutex
-	fileListCache   map[string]listResponse
+	name     string
+	root     string
+	opt      Options
+	features *fs.Features
+	token    string
+	tokenMu  sync.Mutex
+	srv      *rest.Client
+	pacer    *fs.Pacer
 
 	userPermission int
 	// cfCookies and cfCookieExpiry store Cloudflare cookies per host.
@@ -149,8 +211,14 @@ type Fs struct {
 	cfUserAgent    string
 	cfMu           sync.Mutex
 
-	// The underlying HTTP client used to build rest.Client.
-	httpClient *http.Client
+	// httpClient talks to OpenList; directClient is isolated for 3P storage CDNs.
+	httpClient   *http.Client
+	directClient *http.Client
+
+	transferItCacheMu sync.Mutex
+	transferItCache   map[string]transferItCachedURL
+	transferItAPIBase string
+	transferItSeq     atomic.Int64
 }
 
 // API response structures.
@@ -254,12 +322,12 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 
 	f := &Fs{
-		name:           name,
-		root:           root,
-		opt:            *opt,
-		fileListCache:  make(map[string]listResponse),
-		cfCookies:      make(map[string]*http.Cookie),
-		cfCookieExpiry: make(map[string]time.Time),
+		name:            name,
+		root:            root,
+		opt:             *opt,
+		cfCookies:       make(map[string]*http.Cookie),
+		cfCookieExpiry:  make(map[string]time.Time),
+		transferItCache: make(map[string]transferItCachedURL),
 	}
 
 	// --- Early UA setting ---
@@ -275,11 +343,18 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 
 	client := newClientWithPacer(ctx, opt)
 	f.httpClient = client
+	f.directClient = fshttp.NewClient(ctx)
 	f.srv = rest.NewClient(client).SetRoot(opt.URL)
 	f.pacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(opt.PacerMinSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
 
-	// Login if credentials are provided.
-	if f.opt.Username != "" && f.opt.Password != "" {
+	// Use static token if provided, else login with credentials.
+	if f.opt.Token != "" {
+		if revealed, err := obscure.Reveal(f.opt.Token); err == nil && revealed != "" {
+			f.token = revealed
+		} else {
+			f.token = f.opt.Token
+		}
+	} else if f.opt.Username != "" && f.opt.Password != "" {
 		if err := f.login(ctx); err != nil {
 			return nil, err
 		}
@@ -387,11 +462,20 @@ func (f *Fs) findCookiesForHost(host string) []*http.Cookie {
 // - Chooses the proper client: if the target host equals the API host use f.srv, otherwise use f.httpClient.
 // - Checks for Cloudflare challenge responses and, if detected, refreshes the cookie and retries the request.
 // ----------------------------------------------------------------------------
+func (f *Fs) getToken() string {
+	f.tokenMu.Lock()
+	tok := f.token
+	f.tokenMu.Unlock()
+	return tok
+}
+
 func (f *Fs) doCFRequest(req *http.Request) (*http.Response, error) {
 	// If the request URL host is the same as our API host, add the token (if available).
 	apiBase, err := url.Parse(f.opt.URL)
-	if err == nil && req.URL.Host == apiBase.Host && f.token != "" {
-		req.Header.Set("Authorization", f.token)
+	if err == nil && req.URL.Host == apiBase.Host {
+		if tok := f.getToken(); tok != "" {
+			req.Header.Set("Authorization", tok)
+		}
 	}
 
 	// Add Cloudflare cookie for this request's host if available.
@@ -483,10 +567,16 @@ func shouldRetry(resp *http.Response, err error) (bool, error) {
 // doCFRequestStream works like doCFRequest but streams the response body without loading it all into memory.
 // It still handles Cloudflare challenge responses by checking for a 403 status code.
 func (f *Fs) doCFRequestStream(req *http.Request) (*http.Response, error) {
+	return f.doCFRequestStreamAttempt(req, false)
+}
+
+func (f *Fs) doCFRequestStreamAttempt(req *http.Request, retried bool) (*http.Response, error) {
 	// Add the Authorization token if the request is to our API host.
 	apiBase, err := url.Parse(f.opt.URL)
-	if err == nil && req.URL.Host == apiBase.Host && f.token != "" {
-		req.Header.Set("Authorization", f.token)
+	if err == nil && req.URL.Host == apiBase.Host {
+		if tok := f.getToken(); tok != "" {
+			req.Header.Set("Authorization", tok)
+		}
 	}
 	// Add Cloudflare cookie if available.
 	if f.opt.CfServer != "" {
@@ -530,8 +620,8 @@ func (f *Fs) doCFRequestStream(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	// If we get a Cloudflare challenge (HTTP 403), force a refresh.
-	if resp.StatusCode == 403 {
+	// If we get a Cloudflare challenge (HTTP 403), force a refresh once.
+	if resp.StatusCode == 403 && f.opt.CfServer != "" && !retried {
 		// Read the body (since it's expected to be a challenge page and is small)
 		_, err := io.ReadAll(resp.Body)
 		if err != nil {
@@ -540,14 +630,12 @@ func (f *Fs) doCFRequestStream(req *http.Request) (*http.Response, error) {
 		}
 		_ = resp.Body.Close()
 		// Refresh CF cookies.
-		if f.opt.CfServer != "" {
-			f.cfMu.Lock()
-			if err := f.fetchCloudflare(req.Context(), req.URL.String()); err != nil {
-				f.cfMu.Unlock()
-				return nil, fmt.Errorf("failed to refresh CF cookies on 403: %w", err)
-			}
+		f.cfMu.Lock()
+		if err := f.fetchCloudflare(req.Context(), req.URL.String()); err != nil {
 			f.cfMu.Unlock()
+			return nil, fmt.Errorf("failed to refresh CF cookies on 403: %w", err)
 		}
+		f.cfMu.Unlock()
 		// Recreate the request.
 		newReq, err := http.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), nil)
 		if err != nil {
@@ -558,7 +646,7 @@ func (f *Fs) doCFRequestStream(req *http.Request) (*http.Response, error) {
 			newReq.Header[k] = v
 		}
 		// Retry using streaming.
-		return f.doCFRequestStream(newReq)
+		return f.doCFRequestStreamAttempt(newReq, true)
 	}
 
 	// No buffering: return the response as-is so that the caller can stream the body.
@@ -568,6 +656,10 @@ func (f *Fs) doCFRequestStream(req *http.Request) (*http.Response, error) {
 // doCFRequestMust is a helper that performs an HTTP request via doCFRequest and unmarshals the JSON response into "response".
 // It returns an error if the HTTP request or JSON unmarshalling fails or if the response indicates an error.
 func (f *Fs) doCFRequestMust(ctx context.Context, method, endpoint string, data interface{}, response interface{}) error {
+	return f.doCFRequestMustAttempt(ctx, method, endpoint, data, response, false)
+}
+
+func (f *Fs) doCFRequestMustAttempt(ctx context.Context, method, endpoint string, data interface{}, response interface{}, renewed bool) error {
 	var reqBody io.Reader
 	if data != nil {
 		jsonData, err := json.Marshal(data)
@@ -601,14 +693,15 @@ func (f *Fs) doCFRequestMust(ctx context.Context, method, endpoint string, data 
 	}
 	// Check for error codes in common response types.
 	if err := f.handleResponse(response); err != nil {
-		// If unauthorized, try to renew token and retry.
-		if err.Error() == "unauthorized access" {
+		// If unauthorized, try to renew token once and retry (when username/password are used).
+		if err.Error() == "unauthorized access" && !renewed && f.canRenewToken() {
 			f.tokenMu.Lock()
-			defer f.tokenMu.Unlock()
-			if err := f.login(ctx); err != nil {
-				return fmt.Errorf("token renewal failed: %w", err)
+			loginErr := f.login(ctx)
+			f.tokenMu.Unlock()
+			if loginErr != nil {
+				return fmt.Errorf("token renewal failed: %w", loginErr)
 			}
-			return f.doCFRequestMust(ctx, method, endpoint, data, response)
+			return f.doCFRequestMustAttempt(ctx, method, endpoint, data, response, true)
 		}
 		return err
 	}
@@ -657,51 +750,112 @@ func (f *Fs) fileInfoToDirEntry(item fileInfo, dir string) fs.DirEntry {
 	}
 }
 
-// List lists the objects and directories in dir.
+// List lists the objects and directories in dir across all pages.
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
-	if cached, ok := f.getCachedList(dir); ok {
-		for _, item := range cached.Data.Content {
+	if dir == "." {
+		dir = ""
+	}
+	const perPage = 1000
+	fullPath := path.Join(f.root, dir)
+	for page := 1; ; page++ {
+		data := map[string]interface{}{
+			"path":     fullPath,
+			"per_page": perPage,
+			"page":     page,
+			"password": f.opt.MetaPass,
+		}
+		if page == 1 && f.userPermission == 2 {
+			data["refresh"] = true
+		}
+		var listResp listResponse
+		if err = f.doCFRequestMust(ctx, "POST", apiList, data, &listResp); err != nil {
+			return nil, err
+		}
+		for _, item := range listResp.Data.Content {
 			entries = append(entries, f.fileInfoToDirEntry(item, dir))
 		}
-		return entries, nil
-	}
-	data := map[string]interface{}{
-		"path":     path.Join(f.root, dir),
-		"per_page": 1000,
-		"page":     1,
-		"password": f.opt.MetaPass,
-	}
-	if f.userPermission == 2 {
-		data["refresh"] = true
-	}
-	var listResp listResponse
-	if err = f.doCFRequestMust(ctx, "POST", apiList, data, &listResp); err != nil {
-		return nil, err
-	}
-	f.setCachedList(dir, listResp)
-	for _, item := range listResp.Data.Content {
-		entries = append(entries, f.fileInfoToDirEntry(item, dir))
+		if len(listResp.Data.Content) == 0 ||
+			len(listResp.Data.Content) < perPage ||
+			(listResp.Data.Total > 0 && len(entries) >= listResp.Data.Total) {
+			break
+		}
 	}
 	return entries, nil
 }
 
 // Put uploads an object to the remote.
 func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-	remote := src.Remote()
-	size := src.Size()
+	return f.put(ctx, in, src, src.Remote(), true, options...)
+}
+
+func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, remote string, overwrite bool, options ...fs.OpenOption) (fs.Object, error) {
+	directMode := strings.ToLower(strings.TrimSpace(f.opt.DirectUpload))
+	if directMode == "" {
+		directMode = "auto"
+	}
+
 	modTime := src.ModTime(ctx)
-	putURL := f.opt.URL + "/api/fs/put"
-	req, err := http.NewRequestWithContext(ctx, "PUT", putURL, in)
+	size := src.Size()
+
+	if directMode != "off" {
+		uSrc := newUploadSource(in, src, f.opt)
+		defer uSrc.Close()
+
+		fullPath := path.Join(f.root, remote)
+		dstDir := path.Dir(fullPath)
+		fileName := path.Base(fullPath)
+
+		obj, err := f.directUpload(ctx, uSrc, dstDir, fileName, remote, modTime, overwrite)
+		if err == nil {
+			return obj, nil
+		}
+		if !errors.Is(err, errFallbackServerPut) {
+			return nil, err
+		}
+		if directMode == "only" {
+			return nil, fmt.Errorf("direct_upload=only: server or storage does not support direct upload: %w", err)
+		}
+
+		reader, rErr := uSrc.UploadReader()
+		if rErr != nil {
+			return nil, rErr
+		}
+		return f.doServerPut(ctx, reader, uSrc.size, remote, modTime)
+	}
+
+	return f.doServerPut(ctx, in, size, remote, modTime)
+}
+
+// doServerPut streams the object directly through /api/fs/put using the raw HTTP
+// client (avoiding doCFRequest, which discards request bodies on 403 retries).
+func (f *Fs) doServerPut(ctx context.Context, in io.Reader, size int64, remote string, modTime time.Time) (fs.Object, error) {
+	var body io.Reader = in
+	if size == 0 {
+		body = http.NoBody
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, f.opt.URL+apiPut, body)
 	if err != nil {
 		return nil, err
 	}
-	encodedFilePath := url.PathEscape(path.Join(f.root, remote))
-	req.Header.Set("File-Path", encodedFilePath)
+	if tok := f.getToken(); tok != "" {
+		req.Header.Set("Authorization", tok)
+	}
+	if f.opt.CfServer != "" {
+		f.cfMu.Lock()
+		for _, cookie := range f.findCookiesForHost(req.URL.Host) {
+			req.AddCookie(cookie)
+		}
+		f.cfMu.Unlock()
+	}
+	req.Header.Set("File-Path", url.PathEscape(path.Join(f.root, remote)))
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("Content-Length", fmt.Sprintf("%d", size))
-	req.Header.Set("last-modified", fmt.Sprintf("%d", modTime.UnixMilli()))
-	req.ContentLength = size
-	resp, err := f.doCFRequest(req)
+	if size >= 0 {
+		req.Header.Set("Content-Length", strconv.FormatInt(size, 10))
+		req.ContentLength = size
+	}
+	req.Header.Set("last-modified", strconv.FormatInt(modTime.UnixMilli(), 10))
+
+	resp, err := f.srv.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -710,7 +864,7 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 			fs.Errorf(ctx, "Failed to close response body: %v", err)
 		}
 	}()
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, err
 	}
@@ -719,13 +873,14 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(bodyBytes, &uploadResp); err != nil {
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("upload failed (http %d): %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+		}
 		return nil, err
 	}
 	if uploadResp.Code != 200 {
 		return nil, fmt.Errorf("upload failed: %s", uploadResp.Message)
 	}
-	parentDir := path.Dir(src.Remote())
-	f.invalidateCache(parentDir)
 	return &Object{
 		fs:      f,
 		remote:  remote,
@@ -736,12 +891,11 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 
 // Mkdir creates a directory.
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
-	mkdirURL := "/api/fs/mkdir"
 	data := map[string]string{
 		"path": path.Join(f.root, dir),
 	}
 	var mkdirResp requestResponse
-	return f.doCFRequestMust(ctx, "POST", mkdirURL, data, &mkdirResp)
+	return f.doCFRequestMust(ctx, "POST", apiMkdir, data, &mkdirResp)
 }
 
 // Rmdir removes an empty directory.
@@ -751,20 +905,13 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 
 // purgeDir removes the directory.
 func (f *Fs) purgeDir(ctx context.Context, dir string, recursive bool) error {
-	removeURL := "/api/fs/remove"
 	names := []string{"."}
 	data := map[string]interface{}{
 		"dir":   path.Join(f.root, dir),
 		"names": names,
 	}
 	var removeResp requestResponse
-	if err := f.doCFRequestMust(ctx, "POST", removeURL, data, &removeResp); err != nil {
-		return err
-	}
-	f.fileListCacheMu.Lock()
-	delete(f.fileListCache, dir)
-	f.fileListCacheMu.Unlock()
-	return nil
+	return f.doCFRequestMust(ctx, "POST", apiRemove, data, &removeResp)
 }
 
 // Object methods.
@@ -793,37 +940,69 @@ func (o *Object) Storable() bool {
 	return true
 }
 
-// Open retrieves the raw download URL and uses doCFRequest to handle CF challenges.
+// Open retrieves the download URL (or Transfer.it client_offload) and streams the content.
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	getURL := "/api/fs/get"
-	data := map[string]string{
-		"path": path.Join(o.fs.root, o.remote),
+	fullPath := path.Join(o.fs.root, o.remote)
+	var getData struct {
+		RawURL        string             `json:"raw_url"`
+		ClientOffload *clientOffloadInfo `json:"client_offload"`
 	}
-	var getResp struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			RawURL string `json:"raw_url"`
-		} `json:"data"`
-	}
-	if err := o.fs.doCFRequestMust(ctx, "POST", getURL, data, &getResp); err != nil {
+	if err := o.fs.doAPIJSON(ctx, http.MethodPost, apiGet, map[string]string{
+		"path":     fullPath,
+		"password": o.fs.opt.MetaPass,
+	}, nil, &getData); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", getResp.Data.RawURL, nil)
+
+	if getData.ClientOffload != nil && strings.EqualFold(getData.ClientOffload.Provider, "transferit") {
+		return o.fs.openTransferItOffload(ctx, getData.ClientOffload, path.Base(o.remote), o.size, options...)
+	}
+
+	downloadURL := getData.RawURL
+	var extraHeaders http.Header
+	if o.fs.opt.UseLinkAPI {
+		var linkData struct {
+			URL    string      `json:"url"`
+			Header http.Header `json:"header"`
+		}
+		if err := o.fs.doAPIJSON(ctx, http.MethodPost, apiLink, map[string]string{
+			"path": fullPath,
+		}, nil, &linkData); err == nil && linkData.URL != "" {
+			downloadURL = linkData.URL
+			extraHeaders = linkData.Header
+		}
+	}
+	if downloadURL == "" {
+		return nil, errors.New("failed to open object: empty download URL")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return nil, err
+	}
+	for k, vals := range extraHeaders {
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
 	}
 	fs.FixRangeOption(options, o.size)
 	fs.OpenOptionAddHTTPHeaders(req.Header, options)
 	if o.size == 0 {
 		delete(req.Header, "Range")
 	}
-	// Use the streaming helper rather than the buffering doCFRequest.
-	response, err := o.fs.doCFRequestStream(req)
+
+	var response *http.Response
+	apiBase, apiErr := url.Parse(o.fs.opt.URL)
+	targetURL, urlErr := url.Parse(downloadURL)
+	if apiErr == nil && urlErr == nil && targetURL.Host != "" && targetURL.Host != apiBase.Host {
+		// External CDN/storage URL: use isolated directClient so OpenList auth/CF cookies never leak.
+		response, err = o.fs.directClient.Do(req)
+	} else {
+		response, err = o.fs.doCFRequestStream(req)
+	}
 	if err != nil {
 		return nil, err
 	}
-	// Check the status code.
 	if response.StatusCode != 200 && response.StatusCode != 206 {
 		_ = response.Body.Close()
 		return nil, fmt.Errorf("failed to open object: status code %d", response.StatusCode)
@@ -832,22 +1011,27 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 }
 
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
-	_, err := o.fs.Put(ctx, in, src, options...)
-	return err
+	updated, err := o.fs.put(ctx, in, src, o.remote, true, options...)
+	if err != nil {
+		return err
+	}
+	if updatedObj, ok := updated.(*Object); ok {
+		o.size = updatedObj.size
+		o.modTime = updatedObj.modTime
+		o.md5sum = updatedObj.md5sum
+		o.sha1sum = updatedObj.sha1sum
+		o.sha256sum = updatedObj.sha256sum
+	}
+	return nil
 }
 
 func (o *Object) Remove(ctx context.Context) error {
-	removeURL := "/api/fs/remove"
 	data := map[string]interface{}{
 		"dir":   path.Dir(path.Join(o.fs.root, o.remote)),
 		"names": []string{path.Base(o.remote)},
 	}
 	var removeResp requestResponse
-	if err := o.fs.doCFRequestMust(ctx, "POST", removeURL, data, &removeResp); err != nil {
-		return err
-	}
-	o.fs.invalidateCache(path.Dir(o.remote))
-	return nil
+	return o.fs.doCFRequestMust(ctx, "POST", apiRemove, data, &removeResp)
 }
 
 func (o *Object) Hash(ctx context.Context, ty hash.Type) (string, error) {
@@ -895,27 +1079,159 @@ func (f *Fs) String() string {
 	return f.name
 }
 
-// getCachedList retrieves a cached directory listing.
-func (f *Fs) getCachedList(dir string) (listResponse, bool) {
-	f.fileListCacheMu.Lock()
-	defer f.fileListCacheMu.Unlock()
-	cached, ok := f.fileListCache[dir]
-	return cached, ok
+func (f *Fs) sameInstance(src fs.Info) (*Fs, bool) {
+	srcFs, ok := src.(*Fs)
+	if !ok || srcFs.opt.URL != f.opt.URL {
+		return nil, false
+	}
+	return srcFs, true
 }
 
-// setCachedList caches a directory listing.
-func (f *Fs) setCachedList(dir string, resp listResponse) {
-	f.fileListCacheMu.Lock()
-	defer f.fileListCacheMu.Unlock()
-	f.fileListCache[dir] = resp
+func (f *Fs) renameFullPath(ctx context.Context, fullPath, newName string) error {
+	return f.doAPIJSON(ctx, http.MethodPost, apiRename, map[string]string{
+		"path": fullPath,
+		"name": newName,
+	}, nil, nil)
 }
 
-// invalidateCache deletes the cached listing for a directory.
-func (f *Fs) invalidateCache(dir string) {
-	f.fileListCacheMu.Lock()
-	defer f.fileListCacheMu.Unlock()
-	delete(f.fileListCache, dir)
+func (f *Fs) moveFullPath(ctx context.Context, srcDir, dstDir, name string) error {
+	return f.doAPIJSON(ctx, http.MethodPost, apiMove, map[string]any{
+		"src_dir":   srcDir,
+		"dst_dir":   dstDir,
+		"names":     []string{name},
+		"overwrite": true,
+	}, nil, nil)
 }
+
+// Move moves src to this remote under remote using server-side rename/move.
+func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	srcObj, ok := src.(*Object)
+	if !ok {
+		return nil, fs.ErrorCantMove
+	}
+	srcFs, ok := f.sameInstance(src.Fs())
+	if !ok {
+		return nil, fs.ErrorCantMove
+	}
+	srcFull := path.Join(srcFs.root, srcObj.remote)
+	dstFull := path.Join(f.root, remote)
+	srcDir, srcBase := path.Dir(srcFull), path.Base(srcFull)
+	dstDir, dstBase := path.Dir(dstFull), path.Base(dstFull)
+
+	switch {
+	case srcFull == dstFull:
+		// No-op
+	case srcDir == dstDir:
+		if err := f.renameFullPath(ctx, srcFull, dstBase); err != nil {
+			return nil, err
+		}
+	case srcBase == dstBase:
+		if err := f.moveFullPath(ctx, srcDir, dstDir, srcBase); err != nil {
+			return nil, err
+		}
+	default:
+		if err := f.moveFullPath(ctx, srcDir, dstDir, srcBase); err != nil {
+			return nil, err
+		}
+		if err := f.renameFullPath(ctx, path.Join(dstDir, srcBase), dstBase); err != nil {
+			return nil, err
+		}
+	}
+
+	return &Object{
+		fs:        f,
+		remote:    remote,
+		size:      srcObj.size,
+		modTime:   srcObj.modTime,
+		md5sum:    srcObj.md5sum,
+		sha1sum:   srcObj.sha1sum,
+		sha256sum: srcObj.sha256sum,
+	}, nil
+}
+
+// DirMove moves src, srcRemote to this remote at dstRemote using server-side rename/move.
+func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string) error {
+	srcFs, ok := f.sameInstance(src)
+	if !ok {
+		return fs.ErrorCantDirMove
+	}
+	srcFull := path.Join(srcFs.root, srcRemote)
+	dstFull := path.Join(f.root, dstRemote)
+	if srcFull == "/" || dstFull == "/" {
+		return fs.ErrorCantDirMove
+	}
+	if srcFull == dstFull {
+		return nil
+	}
+	srcDir, srcBase := path.Dir(srcFull), path.Base(srcFull)
+	dstDir, dstBase := path.Dir(dstFull), path.Base(dstFull)
+
+	if srcDir == dstDir {
+		return f.renameFullPath(ctx, srcFull, dstBase)
+	}
+	if err := f.moveFullPath(ctx, srcDir, dstDir, srcBase); err != nil {
+		return err
+	}
+	if srcBase != dstBase {
+		return f.renameFullPath(ctx, path.Join(dstDir, srcBase), dstBase)
+	}
+	return nil
+}
+
+// Copy copies src to this remote under remote using server-side copy.
+func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+	srcObj, ok := src.(*Object)
+	if !ok {
+		return nil, fs.ErrorCantCopy
+	}
+	srcFs, ok := f.sameInstance(src.Fs())
+	if !ok {
+		return nil, fs.ErrorCantCopy
+	}
+	srcFull := path.Join(srcFs.root, srcObj.remote)
+	dstFull := path.Join(f.root, remote)
+	srcDir, srcBase := path.Dir(srcFull), path.Base(srcFull)
+	dstDir, dstBase := path.Dir(dstFull), path.Base(dstFull)
+
+	if srcFull == dstFull {
+		return srcObj, nil
+	}
+	if srcDir == dstDir && srcBase != dstBase {
+		// Same-directory copy+rename cannot be expressed safely without clobbering src.
+		return nil, fs.ErrorCantCopy
+	}
+	if err := f.doAPIJSON(ctx, http.MethodPost, apiCopy, map[string]any{
+		"src_dir":   srcDir,
+		"dst_dir":   dstDir,
+		"names":     []string{srcBase},
+		"overwrite": true,
+	}, nil, nil); err != nil {
+		return nil, err
+	}
+	if srcBase != dstBase {
+		if err := f.renameFullPath(ctx, path.Join(dstDir, srcBase), dstBase); err != nil {
+			return nil, err
+		}
+	}
+	return &Object{
+		fs:        f,
+		remote:    remote,
+		size:      srcObj.size,
+		modTime:   srcObj.modTime,
+		md5sum:    srcObj.md5sum,
+		sha1sum:   srcObj.sha1sum,
+		sha256sum: srcObj.sha256sum,
+	}, nil
+}
+
+// Check the interfaces are satisfied.
+var (
+	_ fs.Fs       = (*Fs)(nil)
+	_ fs.Mover    = (*Fs)(nil)
+	_ fs.DirMover = (*Fs)(nil)
+	_ fs.Copier   = (*Fs)(nil)
+	_ fs.Object   = (*Object)(nil)
+)
 
 // fetchCloudflare contacts the CF server to obtain cookies (and optionally a user agent)
 // for the given targetURL.

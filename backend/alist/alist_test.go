@@ -1,0 +1,260 @@
+package alist
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/object"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestOpenListAliasAndTokenAuth(t *testing.T) {
+	reg, err := fs.Find("openlist")
+	require.NoError(t, err)
+	assert.Equal(t, "openlist", reg.Name)
+	assert.Equal(t, "AList / OpenList", reg.Description)
+
+	var loginCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case apiLogin:
+			loginCalls.Add(1)
+			t.Fatal("login must not be called when token option is set")
+		case apiMe:
+			assert.Equal(t, "static-jwt-123", r.Header.Get("Authorization"))
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 2})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	fAny, err := reg.NewFs(t.Context(), "ol", "", configmap.Simple{
+		"url":   srv.URL,
+		"token": "static-jwt-123",
+	})
+	require.NoError(t, err)
+	assert.Zero(t, loginCalls.Load())
+	assert.Equal(t, "static-jwt-123", fAny.(*Fs).getToken())
+}
+
+func TestListPaginationAndFreshness(t *testing.T) {
+	var listCalls atomic.Int32
+	f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case apiMe:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 2})
+		case apiList:
+			listCalls.Add(1)
+			var req struct {
+				Page    int `json:"page"`
+				PerPage int `json:"per_page"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			assert.Equal(t, 1000, req.PerPage)
+
+			var items []fileInfo
+			switch req.Page {
+			case 1:
+				for i := 0; i < 1000; i++ {
+					items = append(items, fileInfo{Name: fmt.Sprintf("f-%04d.txt", i), Size: int64(i)})
+				}
+			case 2:
+				for i := 1000; i < 1250; i++ {
+					items = append(items, fileInfo{Name: fmt.Sprintf("f-%04d.txt", i), Size: int64(i)})
+				}
+			default:
+				t.Fatalf("unexpected page %d", req.Page)
+			}
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+				"total":   1250,
+				"content": items,
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}, nil)
+
+	entries, err := f.List(t.Context(), "")
+	require.NoError(t, err)
+	assert.Len(t, entries, 1250)
+
+	// Calling List again hits /api/fs/list instead of a stale permanent cache.
+	_, err = f.List(t.Context(), "")
+	require.NoError(t, err)
+	assert.Equal(t, int32(4), listCalls.Load())
+}
+
+func TestObjectUpdateTargetRemote(t *testing.T) {
+	var uploadedPath string
+	f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case apiMe:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 0})
+		case apiPut:
+			uploadedPath = r.Header.Get("File-Path")
+			_, _ = io.Copy(io.Discard, r.Body)
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}, map[string]string{"direct_upload": "off"})
+
+	obj := &Object{fs: f, remote: "dir/target-name.txt", size: 3}
+	srcInfo := object.NewStaticObjectInfo("different-src-name.txt", time.Now(), 5, true, nil, nil)
+	require.NoError(t, obj.Update(t.Context(), strings.NewReader("12345"), srcInfo))
+	assert.Contains(t, uploadedPath, "target-name.txt")
+	assert.NotContains(t, uploadedPath, "different-src-name.txt")
+	assert.Equal(t, int64(5), obj.Size())
+}
+
+func TestMoveDirMoveCopy(t *testing.T) {
+	var ops []string
+	f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case apiMe:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 0})
+		case apiRename:
+			var req map[string]string
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			ops = append(ops, fmt.Sprintf("rename:%s->%s", req["path"], req["name"]))
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		case apiMove:
+			var req struct {
+				SrcDir string   `json:"src_dir"`
+				DstDir string   `json:"dst_dir"`
+				Names  []string `json:"names"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			ops = append(ops, fmt.Sprintf("move:%s:%v->%s", req.SrcDir, req.Names, req.DstDir))
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		case apiCopy:
+			var req struct {
+				SrcDir string   `json:"src_dir"`
+				DstDir string   `json:"dst_dir"`
+				Names  []string `json:"names"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			ops = append(ops, fmt.Sprintf("copy:%s:%v->%s", req.SrcDir, req.Names, req.DstDir))
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}, nil)
+
+	src := &Object{fs: f, remote: "a/file.txt", size: 10}
+
+	moved1, err := f.Move(t.Context(), src, "a/renamed.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "a/renamed.txt", moved1.Remote())
+
+	moved2, err := f.Move(t.Context(), src, "b/newname.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "b/newname.txt", moved2.Remote())
+
+	require.NoError(t, f.DirMove(t.Context(), f, "dir1", "sub/dir2"))
+
+	copied, err := f.Copy(t.Context(), src, "c/copyname.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "c/copyname.txt", copied.Remote())
+
+	assert.Equal(t, []string{
+		"rename:/a/file.txt->renamed.txt",
+		"move:/a:[file.txt]->/b",
+		"rename:/b/file.txt->newname.txt",
+		"move:/:[dir1]->/sub",
+		"rename:/sub/dir1->dir2",
+		"copy:/a:[file.txt]->/c",
+		"rename:/c/file.txt->copyname.txt",
+	}, ops)
+}
+
+func TestOpen_TransferItOffloadCacheAnd403Remint(t *testing.T) {
+	var mintCount atomic.Int32
+	var gfsCalls atomic.Int32
+
+	var gfsURL string
+	gfsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("Authorization"))
+		n := gfsCalls.Add(1)
+		if r.URL.Path == "/v1/payload.txt" && n == 3 {
+			// Simulate expired gfs URL on 3rd download -> trigger 1x re-mint.
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("offloaded-content"))
+	}))
+	defer gfsSrv.Close()
+	gfsURL = gfsSrv.URL
+
+	csSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "xh-1", r.URL.Query().Get("x"))
+		assert.Equal(t, "pw-1", r.URL.Query().Get("pw"))
+		m := mintCount.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode([]map[string]string{
+			{"g": fmt.Sprintf("%s/v%d", gfsURL, m)},
+		})
+	}))
+	defer csSrv.Close()
+
+	f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case apiMe:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 0})
+		case apiGet:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+				"raw_url": "",
+				"client_offload": clientOffloadInfo{
+					Provider: "transferit",
+					XH:       "xh-1",
+					Node:     "node-1",
+					Filename: "payload.txt",
+					Size:     17,
+					PWHash:   "pw-1",
+				},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}, nil)
+	f.transferItAPIBase = csSrv.URL
+
+	obj := &Object{fs: f, remote: "payload.txt", size: 17}
+
+	// 1st open mints URL (mintCount=1)
+	rc1, err := obj.Open(t.Context())
+	require.NoError(t, err)
+	b1, err := io.ReadAll(rc1)
+	require.NoError(t, err)
+	_ = rc1.Close()
+	assert.Equal(t, []byte("offloaded-content"), b1)
+	assert.Equal(t, int32(1), mintCount.Load())
+
+	// 2nd open hits 45s cache (mintCount stays 1)
+	rc2, err := obj.Open(t.Context())
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, rc2)
+	_ = rc2.Close()
+	assert.Equal(t, int32(1), mintCount.Load())
+
+	// 3rd open sees 403 on /v1 -> evicts & re-mints /v2 (mintCount=2)
+	rc3, err := obj.Open(t.Context())
+	require.NoError(t, err)
+	b3, err := io.ReadAll(rc3)
+	require.NoError(t, err)
+	_ = rc3.Close()
+	assert.Equal(t, []byte("offloaded-content"), b3)
+	assert.Equal(t, int32(2), mintCount.Load())
+}
