@@ -572,3 +572,102 @@ func TestUploadSource_SlowHashAndSinglePassProbes(t *testing.T) {
 		assert.Zero(t, obj.openCalls.Load())
 	})
 }
+
+func TestDirectUpload_MegaUL_CompletionHandleLeadingDashAndErrorRetry(t *testing.T) {
+	const dashHandle = "-HDUSYhVdjMuSM17bOBgEU8wc9oYp2eQkPn-"
+	payload := []byte("mega-ul-completion-handle-with-leading-dash-regression")
+
+	t.Run("accepts_base64url_handle_starting_with_dash", func(t *testing.T) {
+		var completed *DirectUploadMegaResult
+		storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(dashHandle))
+		}))
+		defer storageSrv.Close()
+
+		f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case apiMe:
+				writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 0})
+			case "/api/fs/direct_upload/init":
+				writeOpenListJSON(w, http.StatusOK, 200, "success", DirectUploadPlan{
+					Status:    directUploadStatusReady,
+					SessionID: "sess-mega-dash",
+					Protocol:  directUploadProtoMegaUL,
+					MegaUL: &DirectUploadMegaUL{
+						UploadURL:      storageSrv.URL + "/ul",
+						ChunkSchedule:  "mega_v1",
+						MaxConcurrency: 1,
+					},
+				})
+			case "/api/fs/direct_upload/complete":
+				var req directUploadCompleteReq
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				completed = req.MegaResult
+				writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+					"name": "dash.mp4",
+					"size": len(payload),
+				})
+			default:
+				t.Fatalf("unexpected path: %s", r.URL.Path)
+			}
+		}, map[string]string{"direct_upload": "only"})
+
+		info := object.NewStaticObjectInfo("dash.mp4", time.Now(), int64(len(payload)), true, nil, nil)
+		_, err := f.Put(t.Context(), bytes.NewReader(payload), info)
+		require.NoError(t, err)
+		require.NotNil(t, completed)
+		assert.Equal(t, dashHandle, completed.UlHandle)
+	})
+
+	t.Run("retries_negative_integer_mega_error_code", func(t *testing.T) {
+		var attempts atomic.Int32
+		var completed *DirectUploadMegaResult
+		storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+			if attempts.Add(1) == 1 {
+				_, _ = w.Write([]byte("-3"))
+				return
+			}
+			_, _ = w.Write([]byte(dashHandle))
+		}))
+		defer storageSrv.Close()
+
+		f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case apiMe:
+				writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 0})
+			case "/api/fs/direct_upload/init":
+				writeOpenListJSON(w, http.StatusOK, 200, "success", DirectUploadPlan{
+					Status:    directUploadStatusReady,
+					SessionID: "sess-mega-err",
+					Protocol:  directUploadProtoMegaUL,
+					MegaUL: &DirectUploadMegaUL{
+						UploadURL:      storageSrv.URL + "/ul",
+						ChunkSchedule:  "mega_v1",
+						MaxConcurrency: 1,
+					},
+				})
+			case "/api/fs/direct_upload/complete":
+				var req directUploadCompleteReq
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				completed = req.MegaResult
+				writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+					"name": "retry.mp4",
+					"size": len(payload),
+				})
+			default:
+				t.Fatalf("unexpected path: %s", r.URL.Path)
+			}
+		}, map[string]string{"direct_upload": "only"})
+
+		info := object.NewStaticObjectInfo("retry.mp4", time.Now(), int64(len(payload)), true, nil, nil)
+		_, err := f.Put(t.Context(), bytes.NewReader(payload), info)
+		require.NoError(t, err)
+		assert.EqualValues(t, 2, attempts.Load())
+		require.NotNil(t, completed)
+		assert.Equal(t, dashHandle, completed.UlHandle)
+	})
+}

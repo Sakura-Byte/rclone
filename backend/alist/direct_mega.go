@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -270,9 +271,17 @@ func (f *Fs) postMegaChunk(ctx context.Context, chunkURL string, payload []byte)
 		return "", fmt.Errorf("mega chunk POST %s status=%d body=%s", chunkURL, resp.StatusCode, string(bodyBytes))
 	}
 	body := strings.TrimSpace(string(bodyBytes))
-	// Only return valid non-error handle strings; intermediate chunks return empty body.
-	if strings.HasPrefix(body, "-") {
+	// Only negative decimal integers are MEGA /ul/ error codes; valid 27-byte base64url completion handles can start with '-'.
+	if isMegaUploadErrorCode(body) {
 		return "", fmt.Errorf("mega chunk POST %s error=%s", chunkURL, body)
 	}
 	return body, nil
+}
+
+func isMegaUploadErrorCode(body string) bool {
+	if !strings.HasPrefix(body, "-") {
+		return false
+	}
+	code, err := strconv.Atoi(body)
+	return err == nil && code < 0
 }
