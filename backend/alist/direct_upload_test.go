@@ -2,6 +2,7 @@ package alist
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/base64"
@@ -17,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
+	fshash "github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -473,5 +476,99 @@ func TestDirectUpload_OnlyRejectsFallbackAndV1Fallback(t *testing.T) {
 		_, err := f.Put(t.Context(), bytes.NewReader(payload), info)
 		require.NoError(t, err)
 		assert.Equal(t, payload, got)
+	})
+}
+
+type mockHashProbeFs struct {
+	*Fs
+	features *fs.Features
+	hashes   fshash.Set
+}
+
+func (m *mockHashProbeFs) Features() *fs.Features { return m.features }
+func (m *mockHashProbeFs) Hashes() fshash.Set     { return m.hashes }
+
+type mockHashProbeObj struct {
+	fs        fs.Fs
+	data      []byte
+	hashCalls atomic.Int32
+	openCalls atomic.Int32
+}
+
+func (o *mockHashProbeObj) Fs() fs.Info                                 { return o.fs }
+func (o *mockHashProbeObj) Remote() string                              { return "probe.bin" }
+func (o *mockHashProbeObj) ModTime(context.Context) time.Time           { return time.Now() }
+func (o *mockHashProbeObj) Size() int64                                 { return int64(len(o.data)) }
+func (o *mockHashProbeObj) String() string                              { return "probe.bin" }
+func (o *mockHashProbeObj) Storable() bool                              { return true }
+func (o *mockHashProbeObj) SetModTime(context.Context, time.Time) error { return nil }
+func (o *mockHashProbeObj) Remove(context.Context) error                { return nil }
+func (o *mockHashProbeObj) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	o.openCalls.Add(1)
+	return io.NopCloser(bytes.NewReader(o.data)), nil
+}
+func (o *mockHashProbeObj) Update(context.Context, io.Reader, fs.ObjectInfo, ...fs.OpenOption) error {
+	return nil
+}
+func (o *mockHashProbeObj) Hash(ctx context.Context, ty fshash.Type) (string, error) {
+	o.hashCalls.Add(1)
+	switch ty {
+	case fshash.SHA1:
+		sum := sha1.Sum(o.data)
+		return hex.EncodeToString(sum[:]), nil
+	case fshash.MD5:
+		sum := md5.Sum(o.data)
+		return hex.EncodeToString(sum[:]), nil
+	default:
+		return "", fshash.ErrUnsupported
+	}
+}
+
+func TestUploadSource_SlowHashAndSinglePassProbes(t *testing.T) {
+	payload := bytes.Repeat([]byte("SlowHashProbeData-"), 12000) // ~216 KiB
+
+	t.Run("slow_hash_skips_initial_hashes_and_batches_probes_in_one_open", func(t *testing.T) {
+		mf := &mockHashProbeFs{
+			features: &fs.Features{SlowHash: true},
+			hashes:   fshash.NewHashSet(fshash.MD5, fshash.SHA1, fshash.SHA256),
+		}
+		obj := &mockHashProbeObj{fs: mf, data: payload}
+		src := newUploadSource(nil, obj, Options{})
+
+		initHashes := src.InitialHashes(t.Context())
+		assert.Empty(t, initHashes)
+		assert.Zero(t, obj.hashCalls.Load())
+		assert.Zero(t, obj.openCalls.Load())
+
+		vals, err := src.FulfillProbes(t.Context(), []DirectUploadProbeSpec{
+			{ID: "sha1", Kind: "hash", Algo: "sha1"},
+			{ID: "md5", Kind: "hash", Algo: "md5"},
+			{ID: "pre_sha1_128k", Kind: "range_hash", Algo: "sha1", Offset: 0, Length: 128 * 1024},
+		})
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, obj.openCalls.Load())
+		assert.Zero(t, obj.hashCalls.Load())
+
+		wantSHA1 := sha1.Sum(payload)
+		wantMD5 := md5.Sum(payload)
+		wantPre := sha1.Sum(payload[:128*1024])
+		assert.Equal(t, hex.EncodeToString(wantSHA1[:]), vals["sha1"])
+		assert.Equal(t, hex.EncodeToString(wantMD5[:]), vals["md5"])
+		assert.Equal(t, hex.EncodeToString(wantPre[:]), vals["pre_sha1_128k"])
+	})
+
+	t.Run("fast_cloud_hash_only_queries_supported_hashes", func(t *testing.T) {
+		mf := &mockHashProbeFs{
+			features: &fs.Features{SlowHash: false},
+			hashes:   fshash.NewHashSet(fshash.SHA1),
+		}
+		obj := &mockHashProbeObj{fs: mf, data: payload}
+		src := newUploadSource(nil, obj, Options{})
+
+		initHashes := src.InitialHashes(t.Context())
+		wantSHA1 := sha1.Sum(payload)
+		assert.Equal(t, map[string]string{"sha1": hex.EncodeToString(wantSHA1[:])}, initHashes)
+		assert.EqualValues(t, 1, obj.hashCalls.Load())
+		assert.Zero(t, obj.openCalls.Load())
 	})
 }
