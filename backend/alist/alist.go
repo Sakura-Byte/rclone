@@ -742,6 +742,17 @@ func (f *Fs) handleResponse(response interface{}) error {
 	return nil
 }
 
+func isAListNotFound(code int, message string, err error) bool {
+	if code == http.StatusNotFound {
+		return true
+	}
+	msg := strings.ToLower(strings.TrimSpace(message))
+	if msg == "" && err != nil {
+		msg = strings.ToLower(err.Error())
+	}
+	return strings.Contains(msg, "object not found") || strings.Contains(msg, "no such file or directory")
+}
+
 // fileInfoToDirEntry converts a fileInfo instance to a fs.DirEntry.
 func (f *Fs) fileInfoToDirEntry(item fileInfo, dir string) fs.DirEntry {
 	remote := path.Join(dir, item.Name)
@@ -784,6 +795,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		}
 		var listResp listResponse
 		if err = f.doCFRequestMust(ctx, "POST", apiList, data, &listResp); err != nil {
+			if isAListNotFound(int(listResp.Code), listResp.Message, err) {
+				return nil, fs.ErrorDirNotFound
+			}
 			return nil, err
 		}
 		for _, item := range listResp.Data.Content {
@@ -1083,6 +1097,9 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 	dir := path.Dir(remote)
 	entries, err := f.List(ctx, dir)
 	if err != nil {
+		if errors.Is(err, fs.ErrorDirNotFound) {
+			return nil, fs.ErrorObjectNotFound
+		}
 		return nil, err
 	}
 	for _, entry := range entries {

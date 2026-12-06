@@ -374,3 +374,42 @@ func TestTokenRenewalNoDeadlockAndSingleflight(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "token renewal failed")
 }
+
+func TestListAndNewObjectNotFoundMapping(t *testing.T) {
+	f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case apiMe:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 2})
+		case apiList:
+			var req struct {
+				Path string `json:"path"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			switch req.Path {
+			case "/missing-404":
+				writeOpenListJSON(w, http.StatusOK, 404, "object not found", nil)
+			case "/missing-500":
+				writeOpenListJSON(w, http.StatusOK, 500, "object not found", nil)
+			case "/forbidden":
+				writeOpenListJSON(w, http.StatusOK, 403, "permission denied", nil)
+			default:
+				t.Fatalf("unexpected list path: %s", req.Path)
+			}
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}, nil)
+
+	_, err := f.List(t.Context(), "missing-404")
+	require.ErrorIs(t, err, fs.ErrorDirNotFound)
+
+	_, err = f.List(t.Context(), "missing-500")
+	require.ErrorIs(t, err, fs.ErrorDirNotFound)
+
+	_, err = f.List(t.Context(), "forbidden")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, fs.ErrorDirNotFound)
+
+	_, err = f.NewObject(t.Context(), "missing-404/file.mp4")
+	require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
