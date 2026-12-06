@@ -201,6 +201,7 @@ type Fs struct {
 	features *fs.Features
 	token    string
 	tokenMu  sync.Mutex
+	loginMu  sync.Mutex
 	srv      *rest.Client
 	pacer    *fs.Pacer
 
@@ -406,10 +407,10 @@ func (f *Fs) login(ctx context.Context) error {
 		"otpcode":  f.opt.OTPCode,
 	}
 	var loginResp loginResponse
-	if err := f.doCFRequestMust(ctx, "POST", apiLogin, data, &loginResp); err != nil {
+	if err := f.doCFRequestMustAttempt(ctx, "POST", apiLogin, data, &loginResp, true); err != nil {
 		return err
 	}
-	f.token = loginResp.Data.Token
+	f.setToken(loginResp.Data.Token)
 	return nil
 }
 
@@ -469,10 +470,25 @@ func (f *Fs) getToken() string {
 	return tok
 }
 
+func (f *Fs) setToken(tok string) {
+	f.tokenMu.Lock()
+	f.token = tok
+	f.tokenMu.Unlock()
+}
+
+func (f *Fs) renewToken(ctx context.Context, failedToken string) error {
+	f.loginMu.Lock()
+	defer f.loginMu.Unlock()
+	if cur := f.getToken(); cur != "" && cur != failedToken {
+		return nil
+	}
+	return f.login(ctx)
+}
+
 func (f *Fs) doCFRequest(req *http.Request) (*http.Response, error) {
 	// If the request URL host is the same as our API host, add the token (if available).
 	apiBase, err := url.Parse(f.opt.URL)
-	if err == nil && req.URL.Host == apiBase.Host {
+	if err == nil && req.URL.Host == apiBase.Host && !strings.HasSuffix(req.URL.Path, apiLogin) {
 		if tok := f.getToken(); tok != "" {
 			req.Header.Set("Authorization", tok)
 		}
@@ -679,6 +695,7 @@ func (f *Fs) doCFRequestMustAttempt(ctx context.Context, method, endpoint string
 	if err != nil {
 		return err
 	}
+	failedToken := req.Header.Get("Authorization")
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
 			fs.Errorf(ctx, "Failed to close response body: %v", err)
@@ -695,9 +712,7 @@ func (f *Fs) doCFRequestMustAttempt(ctx context.Context, method, endpoint string
 	if err := f.handleResponse(response); err != nil {
 		// If unauthorized, try to renew token once and retry (when username/password are used).
 		if err.Error() == "unauthorized access" && !renewed && f.canRenewToken() {
-			f.tokenMu.Lock()
-			loginErr := f.login(ctx)
-			f.tokenMu.Unlock()
+			loginErr := f.renewToken(ctx, failedToken)
 			if loginErr != nil {
 				return fmt.Errorf("token renewal failed: %w", loginErr)
 			}

@@ -222,6 +222,7 @@ func (f *Fs) doAPIJSONAttempt(ctx context.Context, method, endpoint string, reqB
 	if err != nil {
 		return err
 	}
+	failedToken := req.Header.Get("Authorization")
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
@@ -243,9 +244,7 @@ func (f *Fs) doAPIJSONAttempt(ctx context.Context, method, endpoint string, reqB
 
 	isUnauthorized := resp.StatusCode == http.StatusUnauthorized || env.Code == http.StatusUnauthorized
 	if isUnauthorized && !renewed && f.canRenewToken() {
-		f.tokenMu.Lock()
-		loginErr := f.login(ctx)
-		f.tokenMu.Unlock()
+		loginErr := f.renewToken(ctx, failedToken)
 		if loginErr != nil {
 			return fmt.Errorf("token renewal failed: %w", loginErr)
 		}

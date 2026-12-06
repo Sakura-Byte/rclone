@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -257,4 +259,118 @@ func TestOpen_TransferItOffloadCacheAnd403Remint(t *testing.T) {
 	_ = rc3.Close()
 	assert.Equal(t, []byte("offloaded-content"), b3)
 	assert.Equal(t, int32(2), mintCount.Load())
+}
+
+func TestTokenRenewalNoDeadlockAndSingleflight(t *testing.T) {
+	reg, err := fs.Find("openlist")
+	require.NoError(t, err)
+
+	var loginCalls atomic.Int32
+	var activeToken atomic.Value
+	var failLogin atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case apiLogin:
+			assert.Empty(t, r.Header.Get("Authorization"))
+			if failLogin.Load() {
+				writeOpenListJSON(w, http.StatusOK, 401, "invalid credentials", nil)
+				return
+			}
+			n := loginCalls.Add(1)
+			// Delay slightly so concurrent callers pile up on renewToken/loginMu.
+			if n == 2 {
+				time.Sleep(40 * time.Millisecond)
+			}
+			tok := fmt.Sprintf("tok-%d", n)
+			activeToken.Store(tok)
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"token": tok})
+		case apiMe:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 2})
+		case "/api/fs/direct_upload/complete":
+			expected, _ := activeToken.Load().(string)
+			if r.Header.Get("Authorization") != expected || expected == "tok-1" {
+				// Simulate OpenList restart invalidating tok-1; only tok-2+ is accepted.
+				if expected == "tok-1" {
+					expected = "tok-2"
+				}
+				if r.Header.Get("Authorization") != expected {
+					writeOpenListJSON(w, http.StatusOK, 401, "that's not even a token", nil)
+					return
+				}
+			}
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+				"name": "done.bin",
+				"size": 123,
+			})
+		case apiList:
+			expected, _ := activeToken.Load().(string)
+			if expected == "tok-2" || r.Header.Get("Authorization") != expected {
+				// First hit with tok-2 simulates a stale token -> forces renewal to tok-3.
+				if expected == "tok-2" {
+					writeOpenListJSON(w, http.StatusOK, 401, "unauthorized", nil)
+					return
+				}
+				writeOpenListJSON(w, http.StatusOK, 401, "unauthorized", nil)
+				return
+			}
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+				"total":   0,
+				"content": []any{},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	fAny, err := reg.NewFs(t.Context(), "ol-renew", "", configmap.Simple{
+		"url":      srv.URL,
+		"username": "admin",
+		"password": obscure.MustObscure("secret-pass"),
+	})
+	require.NoError(t, err)
+	f := fAny.(*Fs)
+	require.Equal(t, int32(1), loginCalls.Load())
+	require.Equal(t, "tok-1", f.getToken())
+
+	// 1. 8 concurrent doAPIJSON calls get 401 for tok-1 -> renew once to tok-2 without deadlocking.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var out struct {
+				Name string `json:"name"`
+				Size int64  `json:"size"`
+			}
+			err := f.doAPIJSON(t.Context(), http.MethodPost, "/api/fs/direct_upload/complete", map[string]any{"x": 1}, nil, &out)
+			if err == nil && out.Name != "done.bin" {
+				err = fmt.Errorf("unexpected response: %+v", out)
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	assert.Equal(t, int32(2), loginCalls.Load())
+	assert.Equal(t, "tok-2", f.getToken())
+
+	// 2. doCFRequestMust sees 401 on tok-2 -> renews to tok-3 and retries cleanly.
+	var listResp listResponse
+	require.NoError(t, f.doCFRequestMust(t.Context(), http.MethodPost, apiList, map[string]any{"path": "/"}, &listResp))
+	assert.Equal(t, int32(3), loginCalls.Load())
+	assert.Equal(t, "tok-3", f.getToken())
+
+	// 3. When apiLogin itself returns 401, doCFRequestMust returns an error promptly without looping.
+	failLogin.Store(true)
+	f.setToken("expired-tok")
+	activeToken.Store("tok-2")
+	err = f.doCFRequestMust(t.Context(), http.MethodPost, apiList, map[string]any{"path": "/"}, &listResp)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "token renewal failed")
 }
