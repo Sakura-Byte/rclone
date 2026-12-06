@@ -955,7 +955,12 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	}
 
 	if getData.ClientOffload != nil && strings.EqualFold(getData.ClientOffload.Provider, "transferit") {
-		return o.fs.openTransferItOffload(ctx, getData.ClientOffload, path.Base(o.remote), o.size, options...)
+		rc, err := o.fs.openTransferItOffload(ctx, getData.ClientOffload, path.Base(o.remote), o.size, options...)
+		if err == nil || getData.RawURL == "" || ctx.Err() != nil {
+			return rc, err
+		}
+		// Direct Transfer.it access failed (rate limit, expired link, ...): fall back to OpenList's own link.
+		fs.Debugf(o, "Transfer.it direct download failed, falling back to OpenList link: %v", err)
 	}
 
 	downloadURL := getData.RawURL

@@ -89,20 +89,37 @@ func (f *Fs) mintTransferItDownloadURL(ctx context.Context, info *clientOffloadI
 		return "", err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "text/plain")
-
-	resp, err := f.directClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return "", err
+	var (
+		raw      []byte
+		resp     *http.Response
+		solution string
+	)
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "text/plain")
+		if solution != "" {
+			req.Header.Set("X-Hashcash", solution)
+		}
+		resp, err = f.directClient.Do(req)
+		if err != nil {
+			return "", err
+		}
+		raw, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if err != nil {
+			return "", err
+		}
+		challenge := resp.Header.Get("X-Hashcash")
+		if resp.StatusCode != http.StatusPaymentRequired || challenge == "" || attempt >= 2 {
+			break
+		}
+		// Rate-limited with a proof-of-work challenge: solve it and retry.
+		if solution, err = solveHashcash(ctx, challenge); err != nil {
+			return "", fmt.Errorf("transferit X-Hashcash: %w", err)
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("transferit mint download URL HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -174,6 +191,11 @@ func (f *Fs) openTransferItOffload(ctx context.Context, info *clientOffloadInfo,
 		resp, err := f.directClient.Do(req)
 		if err != nil {
 			return nil, err
+		}
+		if resp.StatusCode == http.StatusOK && req.Header.Get("Range") != "" {
+			// The server ignored our Range: returning this body would hand the caller the wrong bytes.
+			_ = resp.Body.Close()
+			return nil, errors.New("transferit direct download ignored the Range header")
 		}
 		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
 			return resp.Body, nil
