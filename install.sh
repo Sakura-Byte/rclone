@@ -116,31 +116,42 @@ case "$OS_type" in
 esac
 
 
-#download and unzip
+#download and extract archive (.zip or .tar.gz fallback)
 rclone_zip="rclone-${tag_name}-${OS}-${OS_type}.zip"
 [ $OS = "termux" ] && rclone_zip="rclone-${tag_name}-${OS}-$(dpkg --print-architecture).deb"
 download_link="https://github.com/Sakura-Byte/rclone/releases/download/${tag_name}/${rclone_zip}"
 
-curl -fLJO "$download_link"
 unzip_dir="tmp_unzip_dir_for_rclone"
-# there should be an entry in this switch for each element of unzip_tools_list
-case "$unzip_tool" in
-  'unzip')
-    unzip -a "$rclone_zip" -d "$unzip_dir"
-    ;;
-  '7z')
-    7z x "$rclone_zip" "-o$unzip_dir"
-    ;;
-  'busybox')
-    mkdir -p "$unzip_dir"
-    busybox unzip "$rclone_zip" -d "$unzip_dir"
-    ;;
-  'deb')
-    mkdir -p "$unzip_dir/empty"
-    ;;
-esac
+if [ "$OS" = "termux" ]; then
+  curl -fLJO "$download_link"
+  mkdir -p "$unzip_dir/empty"
+elif curl -fLJO "$download_link"; then
+  # there should be an entry in this switch for each element of unzip_tools_list
+  case "$unzip_tool" in
+    'unzip')
+      unzip -a "$rclone_zip" -d "$unzip_dir"
+      ;;
+    '7z')
+      7z x "$rclone_zip" "-o$unzip_dir"
+      ;;
+    'busybox')
+      mkdir -p "$unzip_dir"
+      busybox unzip "$rclone_zip" -d "$unzip_dir"
+      ;;
+  esac
+else
+  rclone_tgz="rclone-${tag_name}-${OS}-${OS_type}.tar.gz"
+  download_link_tgz="https://github.com/Sakura-Byte/rclone/releases/download/${tag_name}/${rclone_tgz}"
+  curl -fLJO "$download_link_tgz"
+  mkdir -p "$unzip_dir"
+  tar -xzf "$rclone_tgz" -C "$unzip_dir"
+fi
 
-cd $unzip_dir/*
+if [ -f "$unzip_dir/rclone" ]; then
+  cd "$unzip_dir"
+else
+  cd "$unzip_dir"/*
+fi
 
 
 #mounting rclone to environment
@@ -153,12 +164,14 @@ case "$OS" in
     chown root:root /usr/bin/rclone.new
     mv /usr/bin/rclone.new /usr/bin/rclone
     #manual
-    if ! [ -x "$(command -v mandb)" ]; then
-        echo 'mandb not found. The rclone man docs will not be installed.'
-    else
-        mkdir -p /usr/local/share/man/man1
-        cp rclone.1 /usr/local/share/man/man1/
-        mandb
+    if [ -f rclone.1 ]; then
+      if ! [ -x "$(command -v mandb)" ]; then
+          echo 'mandb not found. The rclone man docs will not be installed.'
+      else
+          mkdir -p /usr/local/share/man/man1
+          cp rclone.1 /usr/local/share/man/man1/
+          mandb
+      fi
     fi
     ;;
   'freebsd'|'openbsd'|'netbsd')
@@ -167,9 +180,11 @@ case "$OS" in
     chown root:wheel /usr/bin/rclone.new
     mv /usr/bin/rclone.new /usr/bin/rclone
     #manual
-    mkdir -p /usr/local/man/man1
-    cp rclone.1 /usr/local/man/man1/
-    makewhatis
+    if [ -f rclone.1 ]; then
+      mkdir -p /usr/local/man/man1
+      cp rclone.1 /usr/local/man/man1/
+      makewhatis
+    fi
     ;;
   'osx')
     # Set binary target directory
@@ -179,9 +194,11 @@ case "$OS" in
     chmod a=x "${binTgtDir}/rclone"
     
     # Set manual target directory
-    mkdir -p "${man1TgtDir}" && chmod 555 "${man1TgtDir}"
-    cp rclone.1 "${man1TgtDir}"
-    chmod a=r "${man1TgtDir}/rclone.1"
+    if [ -f rclone.1 ]; then
+      mkdir -p "${man1TgtDir}" && chmod 555 "${man1TgtDir}"
+      cp rclone.1 "${man1TgtDir}"
+      chmod a=r "${man1TgtDir}/rclone.1"
+    fi
     ;;
   'termux')
     cd ../..
