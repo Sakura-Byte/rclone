@@ -23,8 +23,11 @@
     create-release:
       runs-on: ubuntu-latest
       if: github.head_ref == '' && github.repository == 'Sakura-Byte/rclone'
+      permissions:
+        contents: write
       outputs:
         upload_url: ${{ steps.set_upload_url.outputs.upload_url }}
+        release_id: ${{ steps.set_upload_url.outputs.release_id }}
       steps:
         - 
           name: Create Release
@@ -49,6 +52,7 @@
           run: |
             if [ "${{ contains(github.ref, 'refs/tags/') }}" = "true" ]; then
               echo "upload_url=${{ steps.new_release.outputs.upload_url }}" >> "$GITHUB_OUTPUT"
+              echo "release_id=${{ steps.new_release.outputs.id }}" >> "$GITHUB_OUTPUT"
             fi
     build:
       needs:
@@ -58,7 +62,7 @@
       strategy:
         fail-fast: false
         matrix:
-          job_name: ['linux', 'linux_386', 'mac_amd64', 'mac_arm64', 'windows']
+          job_name: ['linux', 'linux_386', 'macos', 'windows']
           # job_name: ['linux', 'linux_386', 'mac_amd64', 'mac_arm64', 'windows', 'other_os', 'go1.21', 'go1.22']
   
           include:
@@ -80,16 +84,7 @@
               gotags: cmount,noselfupdate
               quicktest: true
   
-            - job_name: mac_amd64
-              os: macos-latest
-              go: '>=1.24.0-rc.1'
-              gotags: 'cmount,noselfupdate'
-              build_flags: '-include "^darwin/amd64" -cgo -macos-arch x86_64 -cgo-cflags=-I/usr/local/include -cgo-ldflags=-L/usr/local/lib'
-              quicktest: true
-              racequicktest: true
-              deploy: true
-  
-            - job_name: mac_arm64
+            - job_name: macos
               os: macos-latest
               go: '>=1.24.0-rc.1'
               gotags: 'cmount,noselfupdate'
@@ -238,6 +233,9 @@
           run: |
             if [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then make release_dep_linux ; fi
             make ci_beta
+            if [[ "${{ matrix.job_name }}" == "macos" ]]; then
+              BUILD_FLAGS='-no-clean -include "^darwin/amd64" -cgo -macos-arch x86_64 -cgo-cflags=-I/usr/local/include -cgo-ldflags=-L/usr/local/lib' make ci_beta
+            fi
           env:
             RCLONE_CONFIG_PASS: ${{ secrets.RCLONE_CONFIG_PASS }}
           # working-directory: '$(modulePath)'
@@ -547,6 +545,8 @@
     upload-release:
       if: ${{ contains(github.ref, 'refs/tags/') }}
       needs: [create-release, build]
+      permissions:
+        contents: write
       runs-on: ubuntu-latest
       steps:
         - name: Checkout
@@ -571,3 +571,15 @@
           with:
             upload_url: ${{ needs.create-release.outputs.upload_url }}
             asset_path: 'build/*'
+        -
+          name: Publish Release
+          env:
+            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          run: |
+            RELEASE_ID="${{ needs.create-release.outputs.release_id }}"
+            if [ -z "$RELEASE_ID" ]; then
+              RELEASE_ID=$(gh api "repos/${{ github.repository }}/releases" --jq ".[] | select(.draft == true and .tag_name == \"${{ github.ref_name }}\") | .id" | head -n 1)
+            fi
+            gh api -X PATCH "repos/${{ github.repository }}/releases/${RELEASE_ID}" \
+              -F draft=false \
+              -f make_latest=true
