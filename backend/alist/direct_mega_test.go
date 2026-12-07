@@ -187,19 +187,67 @@ func TestComputeMegaChunkMAC_BitExactAndZeroAlloc(t *testing.T) {
 		return mac
 	}
 
-	for _, sz := range []int{0, 1, 15, 16, 17, 4095, 4096, 4097, 8192, 131072, 1048576} {
+	rk := expandAES128RoundKeys(key16)
+	for _, sz := range []int{0, 1, 15, 16, 17, 31, 32, 33, 4095, 4096, 4097, 8192, 131072, 1048576} {
 		data := make([]byte, sz)
 		for i := range data {
 			data[i] = byte((i*73 + 19) & 0xff)
 		}
-		assert.Equal(t, refMAC(data), computeMegaChunkMAC(blk, nonce, data), "size=%d", sz)
+		want := refMAC(data)
+		assert.Equal(t, want, computeMegaChunkMAC(blk, nonce, data), "generic size=%d", sz)
+		assert.Equal(t, want, computeMegaChunkMACWithRK(blk, &rk, nonce, data), "fast size=%d", sz)
+	}
+
+	// Verify across 64 distinct keys/nonces and mixed lengths
+	for k := 0; k < 64; k++ {
+		var rkKey [16]byte
+		var rkNonce [8]byte
+		for i := range rkKey {
+			rkKey[i] = byte((k*31 + i*17 + 7) & 0xff)
+		}
+		for i := range rkNonce {
+			rkNonce[i] = byte((k*13 + i*29 + 3) & 0xff)
+		}
+		b, err := aes.NewCipher(rkKey[:])
+		require.NoError(t, err)
+		expanded := expandAES128RoundKeys(rkKey)
+		buf := make([]byte, 1000+k*7)
+		for i := range buf {
+			buf[i] = byte((i*k + i>>2) & 0xff)
+		}
+		assert.Equal(t, computeMegaChunkMAC(b, rkNonce, buf), computeMegaChunkMACWithRK(b, &expanded, rkNonce, buf), "key=%d", k)
 	}
 
 	big := make([]byte, 1048576)
 	allocs := testing.AllocsPerRun(5, func() {
-		_ = computeMegaChunkMAC(blk, nonce, big)
+		_ = computeMegaChunkMACWithRK(blk, &rk, nonce, big)
 	})
-	assert.LessOrEqual(t, allocs, float64(2), "computeMegaChunkMAC must not allocate chunk-sized buffers")
+	assert.LessOrEqual(t, allocs, float64(1), "computeMegaChunkMACWithRK must not allocate chunk-sized buffers")
+}
+
+func BenchmarkComputeMegaChunkMAC_Generic(b *testing.B) {
+	var key16 [16]byte
+	var nonce [8]byte
+	blk, _ := aes.NewCipher(key16[:])
+	big := make([]byte, 1048576)
+	b.SetBytes(int64(len(big)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = computeMegaChunkMAC(blk, nonce, big)
+	}
+}
+
+func BenchmarkComputeMegaChunkMAC_Fast(b *testing.B) {
+	var key16 [16]byte
+	var nonce [8]byte
+	blk, _ := aes.NewCipher(key16[:])
+	rk := expandAES128RoundKeys(key16)
+	big := make([]byte, 1048576)
+	b.SetBytes(int64(len(big)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = computeMegaChunkMACWithRK(blk, &rk, nonce, big)
+	}
 }
 
 func TestUploadMegaUL_DefaultZeroHashAndRoundTripDecrypt(t *testing.T) {
