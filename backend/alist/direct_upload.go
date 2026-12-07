@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path"
 	"strings"
 	"time"
 
@@ -276,7 +275,7 @@ func (f *Fs) abortDirectUploadBestEffort(ctx context.Context, sessionID string) 
 	_ = f.doAPIJSON(abortCtx, http.MethodPost, "/api/fs/direct_upload/abort", directUploadAbortReq{SessionID: sessionID}, nil, nil)
 }
 
-func (f *Fs) tryLegacyV1DirectUpload(ctx context.Context, src *uploadSource, dstDir, fileName string, modTime time.Time, overwrite bool) (fs.Object, error) {
+func (f *Fs) tryLegacyV1DirectUpload(ctx context.Context, src *uploadSource, dstDir, fileName, remote string, modTime time.Time, overwrite bool) (fs.Object, error) {
 	owHeader := "true"
 	if !overwrite {
 		owHeader = "false"
@@ -324,8 +323,6 @@ func (f *Fs) tryLegacyV1DirectUpload(ctx context.Context, src *uploadSource, dst
 		return nil, err
 	}
 
-	remote := strings.TrimPrefix(path.Join(dstDir, fileName), f.root)
-	remote = strings.TrimPrefix(remote, "/")
 	return &Object{
 		fs:      f,
 		remote:  remote,
@@ -353,7 +350,7 @@ func (f *Fs) directUpload(ctx context.Context, src *uploadSource, dstDir, fileNa
 	var plan DirectUploadPlan
 	if err := f.doAPIJSON(ctx, http.MethodPost, "/api/fs/direct_upload/init", initReq, nil, &plan); err != nil {
 		if isDirectUploadUnsupported(err) {
-			return f.tryLegacyV1DirectUpload(ctx, src, dstDir, fileName, modTime, overwrite)
+			return f.tryLegacyV1DirectUpload(ctx, src, dstDir, fileName, remote, modTime, overwrite)
 		}
 		return nil, err
 	}

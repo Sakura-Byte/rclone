@@ -176,27 +176,29 @@ func init() {
 
 // Options defines the configuration for this backend.
 type Options struct {
-	URL               string        `config:"url"`
-	Username          string        `config:"username"`
-	Password          string        `config:"password"`
-	Token             string        `config:"token"`
-	PacerMinSleep     fs.Duration   `config:"pacer_min_sleep"`
-	OTPCode           string        `config:"otp_code"`
-	MetaPass          string        `config:"meta_pass"`
-	RootPath          string        `config:"root_path"`
-	CfServer          string        `config:"cf_server"`
-	UserAgent         string        `config:"user_agent"`
-	DirectUpload      string        `config:"direct_upload"`
-	UploadConcurrency int           `config:"upload_concurrency"`
-	HashMemoryLimit   fs.SizeSuffix `config:"hash_memory_limit"`
-	NoBuffer          bool          `config:"no_buffer"`
-	UseLinkAPI        bool          `config:"use_link_api"`
+	URL               string               `config:"url"`
+	Username          string               `config:"username"`
+	Password          string               `config:"password"`
+	Token             string               `config:"token"`
+	PacerMinSleep     fs.Duration          `config:"pacer_min_sleep"`
+	OTPCode           string               `config:"otp_code"`
+	MetaPass          string               `config:"meta_pass"`
+	RootPath          string               `config:"root_path"`
+	CfServer          string               `config:"cf_server"`
+	UserAgent         string               `config:"user_agent"`
+	DirectUpload      string               `config:"direct_upload"`
+	UploadConcurrency int                  `config:"upload_concurrency"`
+	HashMemoryLimit   fs.SizeSuffix        `config:"hash_memory_limit"`
+	NoBuffer          bool                 `config:"no_buffer"`
+	UseLinkAPI        bool                 `config:"use_link_api"`
+	Enc               encoder.MultiEncoder `config:"encoding"`
 }
 
 // Fs represents a remote AList / OpenList server.
 type Fs struct {
 	name     string
 	root     string
+	absRoot  string
 	opt      Options
 	features *fs.Features
 	token    string
@@ -313,6 +315,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 
 	// Ensure URL does not end with '/'
 	opt.URL = strings.TrimSuffix(opt.URL, "/")
+	// Compute native server root path (encoded with opt.Enc).
+	encodedRoot := opt.Enc.FromStandardPath(root)
+	if !strings.HasPrefix(encodedRoot, "/") {
+		encodedRoot = "/" + encodedRoot
+	}
 	// Ensure root starts with '/'
 	if !strings.HasPrefix(root, "/") {
 		root = "/" + root
@@ -320,11 +327,13 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	// Incorporate root_path if provided.
 	if opt.RootPath != "" && opt.RootPath != "/" {
 		root = path.Join(opt.RootPath, root)
+		encodedRoot = path.Join(opt.RootPath, encodedRoot)
 	}
 
 	f := &Fs{
 		name:            name,
 		root:            root,
+		absRoot:         encodedRoot,
 		opt:             *opt,
 		cfCookies:       make(map[string]*http.Cookie),
 		cfCookieExpiry:  make(map[string]time.Time),
@@ -753,9 +762,28 @@ func isAListNotFound(code int, message string, err error) bool {
 	return strings.Contains(msg, "object not found") || strings.Contains(msg, "no such file or directory")
 }
 
+// absPath converts a standard-encoded remote path to the native AList/OpenList server path.
+func (f *Fs) absPath(remote string) string {
+	if remote == "" || remote == "." {
+		return f.absRoot
+	}
+	return path.Join(f.absRoot, f.opt.Enc.FromStandardPath(remote))
+}
+
+// splitAbsPath splits a standard-encoded remote into its native server parent directory and base name.
+func (f *Fs) splitAbsPath(remote string) (dirPath, baseName string) {
+	trimmed := strings.TrimSuffix(remote, "/")
+	if trimmed == "" || trimmed == "." {
+		return path.Dir(f.absRoot), path.Base(f.absRoot)
+	}
+	dir, base := path.Split(trimmed)
+	dir = strings.TrimSuffix(dir, "/")
+	return f.absPath(dir), f.opt.Enc.FromStandardName(base)
+}
+
 // fileInfoToDirEntry converts a fileInfo instance to a fs.DirEntry.
 func (f *Fs) fileInfoToDirEntry(item fileInfo, dir string) fs.DirEntry {
-	remote := path.Join(dir, item.Name)
+	remote := path.Join(dir, f.opt.Enc.ToStandardName(item.Name))
 	if item.IsDir {
 		return fs.NewDir(remote, item.Modified)
 	}
@@ -782,7 +810,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		dir = ""
 	}
 	const perPage = 1000
-	fullPath := path.Join(f.root, dir)
+	fullPath := f.absPath(dir)
 	for page := 1; ; page++ {
 		data := map[string]interface{}{
 			"path":     fullPath,
@@ -830,9 +858,7 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, remote st
 		uSrc := newUploadSource(in, src, f.opt)
 		defer uSrc.Close()
 
-		fullPath := path.Join(f.root, remote)
-		dstDir := path.Dir(fullPath)
-		fileName := path.Base(fullPath)
+		dstDir, fileName := f.splitAbsPath(remote)
 
 		obj, err := f.directUpload(ctx, uSrc, dstDir, fileName, remote, modTime, overwrite)
 		if err == nil {
@@ -876,7 +902,7 @@ func (f *Fs) doServerPut(ctx context.Context, in io.Reader, size int64, remote s
 		}
 		f.cfMu.Unlock()
 	}
-	req.Header.Set("File-Path", url.PathEscape(path.Join(f.root, remote)))
+	req.Header.Set("File-Path", url.PathEscape(f.absPath(remote)))
 	req.Header.Set("Content-Type", "application/octet-stream")
 	if size >= 0 {
 		req.Header.Set("Content-Length", strconv.FormatInt(size, 10))
@@ -921,7 +947,7 @@ func (f *Fs) doServerPut(ctx context.Context, in io.Reader, size int64, remote s
 // Mkdir creates a directory.
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 	data := map[string]string{
-		"path": path.Join(f.root, dir),
+		"path": f.absPath(dir),
 	}
 	var mkdirResp requestResponse
 	return f.doCFRequestMust(ctx, "POST", apiMkdir, data, &mkdirResp)
@@ -936,7 +962,7 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 func (f *Fs) purgeDir(ctx context.Context, dir string, recursive bool) error {
 	names := []string{"."}
 	data := map[string]interface{}{
-		"dir":   path.Join(f.root, dir),
+		"dir":   f.absPath(dir),
 		"names": names,
 	}
 	var removeResp requestResponse
@@ -971,7 +997,7 @@ func (o *Object) Storable() bool {
 
 // Open retrieves the download URL (or Transfer.it client_offload) and streams the content.
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	fullPath := path.Join(o.fs.root, o.remote)
+	fullPath := o.fs.absPath(o.remote)
 	var getData struct {
 		RawURL        string             `json:"raw_url"`
 		ClientOffload *clientOffloadInfo `json:"client_offload"`
@@ -984,7 +1010,8 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	}
 
 	if getData.ClientOffload != nil && strings.EqualFold(getData.ClientOffload.Provider, "transferit") {
-		rc, err := o.fs.openTransferItOffload(ctx, getData.ClientOffload, path.Base(o.remote), o.size, options...)
+		fallbackName := o.fs.opt.Enc.FromStandardName(path.Base(o.remote))
+		rc, err := o.fs.openTransferItOffload(ctx, getData.ClientOffload, fallbackName, o.size, options...)
 		if err == nil || getData.RawURL == "" || ctx.Err() != nil {
 			return rc, err
 		}
@@ -1060,9 +1087,10 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 }
 
 func (o *Object) Remove(ctx context.Context) error {
+	dir, name := o.fs.splitAbsPath(o.remote)
 	data := map[string]interface{}{
-		"dir":   path.Dir(path.Join(o.fs.root, o.remote)),
-		"names": []string{path.Base(o.remote)},
+		"dir":   dir,
+		"names": []string{name},
 	}
 	var removeResp requestResponse
 	return o.fs.doCFRequestMust(ctx, "POST", apiRemove, data, &removeResp)
@@ -1150,10 +1178,10 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if !ok {
 		return nil, fs.ErrorCantMove
 	}
-	srcFull := path.Join(srcFs.root, srcObj.remote)
-	dstFull := path.Join(f.root, remote)
-	srcDir, srcBase := path.Dir(srcFull), path.Base(srcFull)
-	dstDir, dstBase := path.Dir(dstFull), path.Base(dstFull)
+	srcDir, srcBase := srcFs.splitAbsPath(srcObj.remote)
+	dstDir, dstBase := f.splitAbsPath(remote)
+	srcFull := path.Join(srcDir, srcBase)
+	dstFull := path.Join(dstDir, dstBase)
 
 	switch {
 	case srcFull == dstFull:
@@ -1192,16 +1220,16 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	if !ok {
 		return fs.ErrorCantDirMove
 	}
-	srcFull := path.Join(srcFs.root, srcRemote)
-	dstFull := path.Join(f.root, dstRemote)
+	srcFull := srcFs.absPath(srcRemote)
+	dstFull := f.absPath(dstRemote)
 	if srcFull == "/" || dstFull == "/" {
 		return fs.ErrorCantDirMove
 	}
 	if srcFull == dstFull {
 		return nil
 	}
-	srcDir, srcBase := path.Dir(srcFull), path.Base(srcFull)
-	dstDir, dstBase := path.Dir(dstFull), path.Base(dstFull)
+	srcDir, srcBase := srcFs.splitAbsPath(srcRemote)
+	dstDir, dstBase := f.splitAbsPath(dstRemote)
 
 	if srcDir == dstDir {
 		return f.renameFullPath(ctx, srcFull, dstBase)
@@ -1225,10 +1253,10 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if !ok {
 		return nil, fs.ErrorCantCopy
 	}
-	srcFull := path.Join(srcFs.root, srcObj.remote)
-	dstFull := path.Join(f.root, remote)
-	srcDir, srcBase := path.Dir(srcFull), path.Base(srcFull)
-	dstDir, dstBase := path.Dir(dstFull), path.Base(dstFull)
+	srcDir, srcBase := srcFs.splitAbsPath(srcObj.remote)
+	dstDir, dstBase := f.splitAbsPath(remote)
+	srcFull := path.Join(srcDir, srcBase)
+	dstFull := path.Join(dstDir, dstBase)
 
 	if srcFull == dstFull {
 		return srcObj, nil

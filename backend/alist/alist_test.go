@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -412,4 +413,262 @@ func TestListAndNewObjectNotFoundMapping(t *testing.T) {
 
 	_, err = f.NewObject(t.Context(), "missing-404/file.mp4")
 	require.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
+
+func TestEncodingRawRoundTrip(t *testing.T) {
+	reg, err := fs.Find("openlist")
+	require.NoError(t, err)
+
+	// Rclone Standard encoding represents native fullwidth slash '／' (U+FF0F) as '‛／' (U+201B U+FF0F),
+	// and a literal '‛／' as '‛‛／'. With encoding=Raw, OpenList must receive the decoded native names.
+	const (
+		stdDir     = "[HANA_はなみん]"
+		stdFile    = "[HANA_はなみん][2025-01-07][【 ASMR ‛／ 耳舐め 】].mp4"
+		nativeFile = "[HANA_はなみん][2025-01-07][【 ASMR ／ 耳舐め 】].mp4"
+		stdRemote  = stdDir + "/" + stdFile
+
+		stdQuoteFile    = "literal_‛‛‛／_quote.mp4"
+		nativeQuoteFile = "literal_‛／_quote.mp4"
+	)
+
+	var storageSrv *httptest.Server
+	storageSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer storageSrv.Close()
+
+	var (
+		gotInitPath      string
+		gotInitFileName  string
+		gotServerPutPath string
+		gotListPaths     []string
+		gotMkdirPath     string
+		gotGetPath       string
+		gotRemoveDir     string
+		gotRemoveNames   []string
+		gotOps           []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case apiMe:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 2})
+		case apiMkdir:
+			var req struct {
+				Path string `json:"path"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotMkdirPath = req.Path
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		case "/api/fs/direct_upload/init":
+			var req directUploadInitReq
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotInitPath = req.Path
+			gotInitFileName = req.FileName
+			writeOpenListJSON(w, http.StatusOK, 200, "success", DirectUploadPlan{
+				Status:    directUploadStatusReady,
+				SessionID: "sess-raw",
+				Protocol:  directUploadProtoHTTPSingle,
+				HTTPSingle: &DirectUploadHTTPSingle{
+					Method:    http.MethodPut,
+					UploadURL: storageSrv.URL + "/upload",
+				},
+			})
+		case "/api/fs/direct_upload/complete":
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+				"name": gotInitFileName,
+				"size": 5,
+			})
+		case apiPut:
+			unescaped, err := url.PathUnescape(r.Header.Get("File-Path"))
+			require.NoError(t, err)
+			gotServerPutPath = unescaped
+			_, _ = io.Copy(io.Discard, r.Body)
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		case apiList:
+			var req struct {
+				Path string `json:"path"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotListPaths = append(gotListPaths, req.Path)
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+				"total": 2,
+				"content": []fileInfo{
+					{Name: nativeFile, Size: 5},
+					{Name: nativeQuoteFile, Size: 7},
+				},
+			})
+		case apiGet:
+			var req struct {
+				Path string `json:"path"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotGetPath = req.Path
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+				"raw_url": storageSrv.URL + "/dl",
+			})
+		case apiRemove:
+			var req struct {
+				Dir   string   `json:"dir"`
+				Names []string `json:"names"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotRemoveDir = req.Dir
+			gotRemoveNames = req.Names
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		case apiRename:
+			var req map[string]string
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotOps = append(gotOps, fmt.Sprintf("rename:%s->%s", req["path"], req["name"]))
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		case apiMove:
+			var req struct {
+				SrcDir string   `json:"src_dir"`
+				DstDir string   `json:"dst_dir"`
+				Names  []string `json:"names"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotOps = append(gotOps, fmt.Sprintf("move:%s:%v->%s", req.SrcDir, req.Names, req.DstDir))
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		case apiCopy:
+			var req struct {
+				SrcDir string   `json:"src_dir"`
+				DstDir string   `json:"dst_dir"`
+				Names  []string `json:"names"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotOps = append(gotOps, fmt.Sprintf("copy:%s:%v->%s", req.SrcDir, req.Names, req.DstDir))
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	fAny, err := reg.NewFs(t.Context(), "ol-raw", "/transferit/ASMR ‛／ Record", configmap.Simple{
+		"url":      srv.URL,
+		"token":    "tok",
+		"encoding": "Raw",
+	})
+	require.NoError(t, err)
+	f := fAny.(*Fs)
+
+	// 1. Mkdir encodes root and dir without literal '‛'
+	require.NoError(t, f.Mkdir(t.Context(), "sub ‛／ dir"))
+	assert.Equal(t, "/transferit/ASMR ／ Record/sub ／ dir", gotMkdirPath)
+
+	// 2. Direct upload Put sends clean native '／' filename (zero '‛') and preserves Standard Remote()
+	srcInfo := object.NewStaticObjectInfo(stdRemote, time.Now(), 5, true, nil, nil)
+	obj, err := f.Put(t.Context(), strings.NewReader("12345"), srcInfo)
+	require.NoError(t, err)
+	assert.Equal(t, "/transferit/ASMR ／ Record/"+stdDir, gotInitPath)
+	assert.Equal(t, nativeFile, gotInitFileName)
+	assert.NotContains(t, gotInitFileName, "‛")
+	assert.Equal(t, stdRemote, obj.Remote())
+
+	// 3. Server Put (direct_upload=off) sends clean native File-Path header
+	fSrvAny, err := reg.NewFs(t.Context(), "ol-raw-srv", "/transferit/ASMR Record", configmap.Simple{
+		"url":           srv.URL,
+		"token":         "tok",
+		"encoding":      "Raw",
+		"direct_upload": "off",
+	})
+	require.NoError(t, err)
+	fSrv := fSrvAny.(*Fs)
+	_, err = fSrv.Put(t.Context(), strings.NewReader("12345"), srcInfo)
+	require.NoError(t, err)
+	assert.Equal(t, "/transferit/ASMR Record/"+stdDir+"/"+nativeFile, gotServerPutPath)
+
+	// 4. List + NewObject convert native '／' back to Standard '‛／' (and literal '‛／' to '‛‛／')
+	entries, err := f.List(t.Context(), stdDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	assert.Equal(t, stdRemote, entries[0].Remote())
+	assert.Equal(t, stdDir+"/"+stdQuoteFile, entries[1].Remote())
+	assert.Equal(t, "/transferit/ASMR ／ Record/"+stdDir, gotListPaths[0])
+
+	found, err := f.NewObject(t.Context(), stdRemote)
+	require.NoError(t, err)
+	assert.Equal(t, stdRemote, found.Remote())
+
+	// 5. Open sends clean native path to /api/fs/get
+	rc, err := found.Open(t.Context())
+	require.NoError(t, err)
+	_ = rc.Close()
+	assert.Equal(t, "/transferit/ASMR ／ Record/"+stdDir+"/"+nativeFile, gotGetPath)
+
+	// 6. Move, Copy, DirMove, Remove all use native paths on the wire
+	moved, err := f.Move(t.Context(), found, stdDir+"/new ‛／ name.mp4")
+	require.NoError(t, err)
+	assert.Equal(t, stdDir+"/new ‛／ name.mp4", moved.Remote())
+
+	copied, err := f.Copy(t.Context(), found, "other ‛／ dir/copy ‛／ name.mp4")
+	require.NoError(t, err)
+	assert.Equal(t, "other ‛／ dir/copy ‛／ name.mp4", copied.Remote())
+
+	require.NoError(t, f.DirMove(t.Context(), f, "dir ‛／ 1", "dir ‛／ 2"))
+
+	assert.Equal(t, []string{
+		fmt.Sprintf("rename:/transferit/ASMR ／ Record/%s/%s->new ／ name.mp4", stdDir, nativeFile),
+		fmt.Sprintf("copy:/transferit/ASMR ／ Record/%s:[%s]->/transferit/ASMR ／ Record/other ／ dir", stdDir, nativeFile),
+		fmt.Sprintf("rename:/transferit/ASMR ／ Record/other ／ dir/%s->copy ／ name.mp4", nativeFile),
+		"rename:/transferit/ASMR ／ Record/dir ／ 1->dir ／ 2",
+	}, gotOps)
+
+	require.NoError(t, found.Remove(t.Context()))
+	assert.Equal(t, "/transferit/ASMR ／ Record/"+stdDir, gotRemoveDir)
+	assert.Equal(t, []string{nativeFile}, gotRemoveNames)
+}
+
+func TestEncodingDefaultLtGtAndSpaces(t *testing.T) {
+	var gotServerPutPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case apiMe:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 0})
+		case apiPut:
+			unescaped, err := url.PathUnescape(r.Header.Get("File-Path"))
+			require.NoError(t, err)
+			gotServerPutPath = unescaped
+			_, _ = io.Copy(io.Discard, r.Body)
+			writeOpenListJSON(w, http.StatusOK, 200, "success", nil)
+		case apiList:
+			writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{
+				"total": 1,
+				"content": []fileInfo{
+					{Name: "␠＜tag＞␠", Size: 3},
+				},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	// Construct via fs.NewFs so RegInfo option defaults (LtGt, LeftSpace, RightSpace, Ctl, Slash, InvalidUtf8) apply.
+	remoteSpec := fmt.Sprintf(":openlist,url=%q,token=%q,direct_upload=off:", srv.URL, "tok")
+	fAny, err := fs.NewFs(t.Context(), remoteSpec)
+	require.NoError(t, err)
+	f := fAny.(*Fs)
+
+	info := object.NewStaticObjectInfo(" <tag> ", time.Now(), 3, true, nil, nil)
+	_, err = f.Put(t.Context(), strings.NewReader("abc"), info)
+	require.NoError(t, err)
+	assert.Equal(t, "/␠＜tag＞␠", gotServerPutPath)
+
+	entries, err := f.List(t.Context(), "")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, " <tag> ", entries[0].Remote())
+
+	// Also verify connection-string override encoding=Raw via fs.NewFs sends literal '／' (no '‛').
+	rawSpec := fmt.Sprintf(":openlist,url=%q,token=%q,direct_upload=off,encoding=Raw:/transferit/ASMR Record", srv.URL, "tok")
+	fRawAny, err := fs.NewFs(t.Context(), rawSpec)
+	require.NoError(t, err)
+	fRaw := fRawAny.(*Fs)
+	rawInfo := object.NewStaticObjectInfo("dir/[【 ASMR ‛／ 耳舐め 】].mp4", time.Now(), 3, true, nil, nil)
+	_, err = fRaw.Put(t.Context(), strings.NewReader("abc"), rawInfo)
+	require.NoError(t, err)
+	assert.Equal(t, "/transferit/ASMR Record/dir/[【 ASMR ／ 耳舐め 】].mp4", gotServerPutPath)
 }
