@@ -403,6 +403,9 @@ func (f *Fs) directUpload(ctx context.Context, src *uploadSource, dstDir, fileNa
 		completeReq.Parts, completeReq.Hashes, uploadErr = f.uploadHTTPMultipart(ctx, plan.SessionID, fileName, src, plan, f.opt.UploadConcurrency)
 	case directUploadProtoMegaUL:
 		completeReq.MegaResult, completeReq.Hashes, uploadErr = f.uploadMegaUL(ctx, src, plan, f.opt.UploadConcurrency)
+		if uploadErr == nil && len(completeReq.Hashes) == 0 && len(initReq.Hashes) > 0 {
+			completeReq.Hashes = initReq.Hashes
+		}
 	default:
 		uploadErr = fmt.Errorf("unsupported direct upload protocol %q", plan.Protocol)
 	}

@@ -67,29 +67,52 @@ func encryptMegaChunkCTR(block cipher.Block, nonce [8]byte, fileOffset int64, ds
 	stream.XORKeyStream(dst, src)
 }
 
-func computeMegaChunkMAC(block cipher.Block, nonce [8]byte, plain []byte) [16]byte {
-	var iv [16]byte
-	copy(iv[:8], nonce[:])
-	copy(iv[8:], nonce[:])
+const megaMaxChunkSize = 1024 * 1024
 
-	cbc := cipher.NewCBCEncrypter(block, iv[:])
-	paddedLen := ((len(plain) + 15) / 16) * 16
-	if paddedLen == 0 {
-		paddedLen = 16
+var megaChunkBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, megaMaxChunkSize)
+		return &b
+	},
+}
+
+func getMegaChunkBuf(size int64) (*[]byte, []byte) {
+	if size <= megaMaxChunkSize {
+		p := megaChunkBufPool.Get().(*[]byte)
+		return p, (*p)[:size]
 	}
-	// Process full 16B blocks without extra allocation when possible, and pad final partial block.
+	b := make([]byte, size)
+	return nil, b
+}
+
+func putMegaChunkBuf(p *[]byte) {
+	if p != nil && cap(*p) == megaMaxChunkSize {
+		megaChunkBufPool.Put(p)
+	}
+}
+
+func computeMegaChunkMAC(block cipher.Block, nonce [8]byte, plain []byte) [16]byte {
 	var mac [16]byte
+	if len(plain) == 0 {
+		return mac
+	}
+	copy(mac[:8], nonce[:])
+	copy(mac[8:], nonce[:])
+
 	full := (len(plain) / 16) * 16
-	if full > 0 {
-		tmp := make([]byte, full)
-		cbc.CryptBlocks(tmp, plain[:full])
-		copy(mac[:], tmp[full-16:])
+	for off := 0; off < full; off += 16 {
+		p := plain[off : off+16]
+		lo := binary.LittleEndian.Uint64(mac[0:8]) ^ binary.LittleEndian.Uint64(p[0:8])
+		hi := binary.LittleEndian.Uint64(mac[8:16]) ^ binary.LittleEndian.Uint64(p[8:16])
+		binary.LittleEndian.PutUint64(mac[0:8], lo)
+		binary.LittleEndian.PutUint64(mac[8:16], hi)
+		block.Encrypt(mac[:], mac[:])
 	}
 	if rem := len(plain) - full; rem > 0 {
-		var last [16]byte
-		copy(last[:], plain[full:])
-		cbc.CryptBlocks(last[:], last[:])
-		copy(mac[:], last[:])
+		for i := 0; i < rem; i++ {
+			mac[i] ^= plain[full+i]
+		}
+		block.Encrypt(mac[:], mac[:])
 	}
 	return mac
 }
@@ -140,9 +163,17 @@ func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUpl
 	}
 
 	uploadURL := strings.TrimRight(plan.MegaUL.UploadURL, "/")
-	md5H := md5.New()
-	sha1H := sha1.New()
-	sha256H := sha256.New()
+	computeHashes := !f.opt.SkipUploadHashes
+	var (
+		md5H    = md5.New()
+		sha1H   = sha1.New()
+		sha256H = sha256.New()
+	)
+	if !computeHashes {
+		md5H = nil
+		sha1H = nil
+		sha256H = nil
+	}
 
 	if src.size == 0 {
 		ulHandle, err := f.postMegaChunk(ctx, uploadURL+"/0", nil)
@@ -153,10 +184,13 @@ func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUpl
 			return nil, nil, errors.New("mega_ul returned empty upload handle for 0-byte file")
 		}
 		fileKeyB64 := condenseAndPackMegaKey(block, key16, nonce, nil)
-		hashes := map[string]string{
-			"md5":    hex.EncodeToString(md5H.Sum(nil)),
-			"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
-			"sha256": hex.EncodeToString(sha256H.Sum(nil)),
+		var hashes map[string]string
+		if computeHashes {
+			hashes = map[string]string{
+				"md5":    hex.EncodeToString(md5H.Sum(nil)),
+				"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
+				"sha256": hex.EncodeToString(sha256H.Sum(nil)),
+			}
 		}
 		return &DirectUploadMegaResult{UlHandle: ulHandle, FileKeyB64: fileKeyB64}, hashes, nil
 	}
@@ -184,21 +218,25 @@ func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUpl
 		if err := egCtx.Err(); err != nil {
 			break
 		}
-		plain := make([]byte, c.size)
+		bufPtr, plain := getMegaChunkBuf(c.size)
 		if _, err := io.ReadFull(r, plain); err != nil {
+			putMegaChunkBuf(bufPtr)
 			cancel()
 			_ = eg.Wait()
 			return nil, nil, fmt.Errorf("read mega chunk %d (offset=%d size=%d): %w", c.index, c.offset, c.size, err)
 		}
-		_, _ = md5H.Write(plain)
-		_, _ = sha1H.Write(plain)
-		_, _ = sha256H.Write(plain)
+		if computeHashes {
+			_, _ = md5H.Write(plain)
+			_, _ = sha1H.Write(plain)
+			_, _ = sha256H.Write(plain)
+		}
 
 		chunk := c
 		eg.Go(func() error {
+			defer putMegaChunkBuf(bufPtr)
 			chunkMACs[chunk.index] = computeMegaChunkMAC(block, nonce, plain)
-			enc := make([]byte, len(plain))
-			encryptMegaChunkCTR(block, nonce, chunk.offset, enc, plain)
+			// Safe to encrypt in-place: plain is owned exclusively by this goroutine and never read again.
+			encryptMegaChunkCTR(block, nonce, chunk.offset, plain, plain)
 
 			chunkURL := fmt.Sprintf("%s/%d", uploadURL, chunk.offset)
 			var body string
@@ -207,7 +245,7 @@ func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUpl
 				if egCtx.Err() != nil {
 					return egCtx.Err()
 				}
-				body, postErr = f.postMegaChunk(egCtx, chunkURL, enc)
+				body, postErr = f.postMegaChunk(egCtx, chunkURL, plain)
 				if postErr == nil {
 					break
 				}
@@ -241,10 +279,13 @@ func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUpl
 	}
 
 	fileKeyB64 := condenseAndPackMegaKey(block, key16, nonce, chunkMACs)
-	hashes := map[string]string{
-		"md5":    hex.EncodeToString(md5H.Sum(nil)),
-		"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
-		"sha256": hex.EncodeToString(sha256H.Sum(nil)),
+	var hashes map[string]string
+	if computeHashes {
+		hashes = map[string]string{
+			"md5":    hex.EncodeToString(md5H.Sum(nil)),
+			"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
+			"sha256": hex.EncodeToString(sha256H.Sum(nil)),
+		}
 	}
 	return &DirectUploadMegaResult{
 		UlHandle:   ulHandle,

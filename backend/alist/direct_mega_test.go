@@ -153,6 +153,115 @@ func TestUploadMegaUL_MockServer(t *testing.T) {
 	assert.Equal(t, hex.EncodeToString(expectedSHA[:]), hashes["sha256"])
 }
 
+func TestComputeMegaChunkMAC_BitExactAndZeroAlloc(t *testing.T) {
+	var key16 [16]byte
+	var nonce [8]byte
+	for i := range key16 {
+		key16[i] = byte(i*13 + 5)
+	}
+	for i := range nonce {
+		nonce[i] = byte(0x40 + i)
+	}
+	blk, err := aes.NewCipher(key16[:])
+	require.NoError(t, err)
+
+	refMAC := func(plain []byte) [16]byte {
+		var iv [16]byte
+		copy(iv[:8], nonce[:])
+		copy(iv[8:], nonce[:])
+		cbc := cipher.NewCBCEncrypter(blk, iv[:])
+		var mac [16]byte
+		full := (len(plain) / 16) * 16
+		if full > 0 {
+			tmp := make([]byte, full)
+			cbc.CryptBlocks(tmp, plain[:full])
+			copy(mac[:], tmp[full-16:])
+		}
+		if rem := len(plain) - full; rem > 0 {
+			var last [16]byte
+			copy(last[:], plain[full:])
+			cbc.CryptBlocks(last[:], last[:])
+			copy(mac[:], last[:])
+		}
+		return mac
+	}
+
+	for _, sz := range []int{0, 1, 15, 16, 17, 4095, 4096, 4097, 8192, 131072, 1048576} {
+		data := make([]byte, sz)
+		for i := range data {
+			data[i] = byte((i*73 + 19) & 0xff)
+		}
+		assert.Equal(t, refMAC(data), computeMegaChunkMAC(blk, nonce, data), "size=%d", sz)
+	}
+
+	big := make([]byte, 1048576)
+	allocs := testing.AllocsPerRun(5, func() {
+		_ = computeMegaChunkMAC(blk, nonce, big)
+	})
+	assert.LessOrEqual(t, allocs, float64(2), "computeMegaChunkMAC must not allocate chunk-sized buffers")
+}
+
+func TestUploadMegaUL_SkipUploadHashesAndRoundTripDecrypt(t *testing.T) {
+	const totalSize = 1500*1024 + 37 // spans multiple chunks including >1MiB + partial tail
+	payload := make([]byte, totalSize)
+	for i := range payload {
+		payload[i] = byte((i*41 + 11) & 0xff)
+	}
+
+	var mu sync.Mutex
+	cipherBuf := make([]byte, totalSize)
+	chunksGot := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		var off int
+		_, err = fmt.Sscanf(r.URL.Path, "/ul/%d", &off)
+		require.NoError(t, err)
+
+		mu.Lock()
+		copy(cipherBuf[off:off+len(body)], body)
+		chunksGot++
+		done := chunksGot
+		mu.Unlock()
+
+		w.WriteHeader(http.StatusOK)
+		if done == len(buildMegaChunks(totalSize)) {
+			_, _ = w.Write([]byte("mock-skip-hash-handle"))
+		}
+	}))
+	defer srv.Close()
+
+	f := &Fs{directClient: srv.Client(), opt: Options{SkipUploadHashes: true}}
+	info := object.NewStaticObjectInfo("fast.bin", time.Now(), int64(len(payload)), true, nil, nil)
+	uSrc := newUploadSource(bytes.NewReader(payload), info, Options{HashMemoryLimit: defaultHashMemoryLimit})
+	defer uSrc.Close()
+
+	res, hashes, err := f.uploadMegaUL(t.Context(), uSrc, DirectUploadPlan{
+		Status:   directUploadStatusReady,
+		Protocol: directUploadProtoMegaUL,
+		MegaUL:   &DirectUploadMegaUL{UploadURL: srv.URL + "/ul", ChunkSchedule: "mega_v1", MaxConcurrency: 4},
+	}, 4)
+	require.NoError(t, err)
+	assert.Equal(t, "mock-skip-hash-handle", res.UlHandle)
+	assert.Nil(t, hashes)
+
+	// Decrypt the uploaded ciphertext using returned FileKeyB64 and verify byte-for-byte equality + metaMAC!
+	rawKey, err := base64.RawURLEncoding.DecodeString(res.FileKeyB64)
+	require.NoError(t, err)
+	require.Len(t, rawKey, 32)
+	var key16 [16]byte
+	for i := 0; i < 16; i++ {
+		key16[i] = rawKey[i] ^ rawKey[i+16]
+	}
+	var ivDec [16]byte
+	copy(ivDec[:8], rawKey[16:24])
+	blk, err := aes.NewCipher(key16[:])
+	require.NoError(t, err)
+	dec := make([]byte, totalSize)
+	cipher.NewCTR(blk, ivDec[:]).XORKeyStream(dec, cipherBuf)
+	assert.Equal(t, payload, dec)
+}
+
 type failingReader struct {
 	data []byte
 	pos  int

@@ -170,6 +170,12 @@ func init() {
 				Default:  false,
 				Advanced: true,
 			},
+			{
+				Name:     "skip_upload_hashes",
+				Help:     "Skip computing MD5/SHA1/SHA256 during MEGA/Transfer.it direct uploads to save CPU (MEGA AES-CBC-MAC still verifies integrity)",
+				Default:  false,
+				Advanced: true,
+			},
 		},
 	})
 }
@@ -191,6 +197,7 @@ type Options struct {
 	HashMemoryLimit   fs.SizeSuffix        `config:"hash_memory_limit"`
 	NoBuffer          bool                 `config:"no_buffer"`
 	UseLinkAPI        bool                 `config:"use_link_api"`
+	SkipUploadHashes  bool                 `config:"skip_upload_hashes"`
 	Enc               encoder.MultiEncoder `config:"encoding"`
 }
 
