@@ -671,3 +671,114 @@ func TestDirectUpload_MegaUL_CompletionHandleLeadingDashAndErrorRetry(t *testing
 		assert.Equal(t, dashHandle, completed.UlHandle)
 	})
 }
+
+func TestDirectUpload_OnlyNeededHashesAcrossAllEngines(t *testing.T) {
+	payload := []byte("unified only-needed hash test payload across all engines")
+	expectedMD5 := md5.Sum(payload)
+	expectedSHA1 := sha1.Sum(payload)
+
+	t.Run("collector_computes_only_requested_missing_algos", func(t *testing.T) {
+		// Nothing requested -> zero work, nil writer, nil sums
+		cNone := newUploadHashCollector(nil, nil)
+		assert.Nil(t, cNone.writer)
+		cNone.Write(payload)
+		assert.Nil(t, cNone.Sums())
+
+		// Request md5+sha1 when md5 is already known from source -> computes ONLY sha1
+		cPartial := newUploadHashCollector([]string{"md5", "SHA1", "sha1"}, map[string]string{"md5": "precomputed"})
+		cPartial.Write(payload)
+		assert.Equal(t, map[string]string{"sha1": hex.EncodeToString(expectedSHA1[:])}, cPartial.Sums())
+		merged := mergeHashes(map[string]string{"md5": "precomputed"}, cPartial.Sums())
+		assert.Equal(t, map[string]string{
+			"md5":  "precomputed",
+			"sha1": hex.EncodeToString(expectedSHA1[:]),
+		}, merged)
+	})
+
+	t.Run("http_single_default_skips_hashes_and_computes_only_when_requested", func(t *testing.T) {
+		for _, want := range [][]string{nil, {"md5"}} {
+			storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer storageSrv.Close()
+
+			var gotHashes map[string]string
+			f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case apiMe:
+					writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 0})
+				case "/api/fs/direct_upload/init":
+					writeOpenListJSON(w, http.StatusOK, 200, "success", DirectUploadPlan{
+						Status:         directUploadStatusReady,
+						SessionID:      "sess-single-h",
+						Protocol:       directUploadProtoHTTPSingle,
+						CompleteHashes: want,
+						HTTPSingle:     &DirectUploadHTTPSingle{Method: http.MethodPut, UploadURL: storageSrv.URL + "/u"},
+					})
+				case "/api/fs/direct_upload/complete":
+					var req directUploadCompleteReq
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+					gotHashes = req.Hashes
+					writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"name": "a.bin", "size": len(payload)})
+				default:
+					t.Fatalf("unexpected path: %s", r.URL.Path)
+				}
+			}, nil)
+
+			info := object.NewStaticObjectInfo("a.bin", time.Now(), int64(len(payload)), true, nil, nil)
+			_, err := f.Put(t.Context(), bytes.NewReader(payload), info)
+			require.NoError(t, err)
+			if len(want) == 0 {
+				assert.Empty(t, gotHashes)
+			} else {
+				assert.Equal(t, map[string]string{"md5": hex.EncodeToString(expectedMD5[:])}, gotHashes)
+			}
+		}
+	})
+
+	t.Run("http_multipart_skips_unused_whole_and_part_hashes", func(t *testing.T) {
+		storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"e1"`)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer storageSrv.Close()
+
+		var gotReq directUploadCompleteReq
+		f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case apiMe:
+				writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"permission": 0})
+			case "/api/fs/direct_upload/init":
+				writeOpenListJSON(w, http.StatusOK, 200, "success", DirectUploadPlan{
+					Status:    directUploadStatusReady,
+					SessionID: "sess-mp-noh",
+					Protocol:  directUploadProtoHTTPMultipart,
+					HTTPMultipart: &DirectUploadHTTPMultipart{
+						PartSize:       int64(len(payload)),
+						TotalParts:     1,
+						MaxConcurrency: 1,
+						NeedETag:       true,
+						NeedPartMD5:    false,
+						Parts: []DirectUploadPartSpec{
+							{PartNumber: 1, Offset: 0, Size: int64(len(payload)), Method: http.MethodPut, UploadURL: storageSrv.URL + "/p1"},
+						},
+					},
+				})
+			case "/api/fs/direct_upload/complete":
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
+				writeOpenListJSON(w, http.StatusOK, 200, "success", map[string]any{"name": "mp.bin", "size": len(payload)})
+			default:
+				t.Fatalf("unexpected path: %s", r.URL.Path)
+			}
+		}, nil)
+
+		info := object.NewStaticObjectInfo("mp.bin", time.Now(), int64(len(payload)), true, nil, nil)
+		_, err := f.Put(t.Context(), bytes.NewReader(payload), info)
+		require.NoError(t, err)
+		assert.Empty(t, gotReq.Hashes)
+		require.Len(t, gotReq.Parts, 1)
+		assert.Empty(t, gotReq.Parts[0].MD5)
+	})
+}

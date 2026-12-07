@@ -134,14 +134,15 @@ func TestUploadMegaUL_MockServer(t *testing.T) {
 	defer uSrc.Close()
 
 	res, hashes, err := f.uploadMegaUL(t.Context(), uSrc, DirectUploadPlan{
-		Status:   directUploadStatusReady,
-		Protocol: directUploadProtoMegaUL,
+		Status:         directUploadStatusReady,
+		Protocol:       directUploadProtoMegaUL,
+		CompleteHashes: []string{"sha256"},
 		MegaUL: &DirectUploadMegaUL{
 			UploadURL:      srv.URL + "/ul",
 			ChunkSchedule:  "mega_v1",
 			MaxConcurrency: 4,
 		},
-	}, 4)
+	}, 4, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "mock-ul-handle-123", res.UlHandle)
 	assert.NotEmpty(t, res.FileKeyB64)
@@ -150,7 +151,7 @@ func TestUploadMegaUL_MockServer(t *testing.T) {
 	assert.Equal(t, 256*1024, receivedOffsets["/ul/131072"])
 	assert.Equal(t, totalSize-384*1024, receivedOffsets["/ul/393216"])
 	expectedSHA := sha256.Sum256(payload)
-	assert.Equal(t, hex.EncodeToString(expectedSHA[:]), hashes["sha256"])
+	assert.Equal(t, map[string]string{"sha256": hex.EncodeToString(expectedSHA[:])}, hashes)
 }
 
 func TestComputeMegaChunkMAC_BitExactAndZeroAlloc(t *testing.T) {
@@ -201,7 +202,7 @@ func TestComputeMegaChunkMAC_BitExactAndZeroAlloc(t *testing.T) {
 	assert.LessOrEqual(t, allocs, float64(2), "computeMegaChunkMAC must not allocate chunk-sized buffers")
 }
 
-func TestUploadMegaUL_SkipUploadHashesAndRoundTripDecrypt(t *testing.T) {
+func TestUploadMegaUL_DefaultZeroHashAndRoundTripDecrypt(t *testing.T) {
 	const totalSize = 1500*1024 + 37 // spans multiple chunks including >1MiB + partial tail
 	payload := make([]byte, totalSize)
 	for i := range payload {
@@ -226,12 +227,12 @@ func TestUploadMegaUL_SkipUploadHashesAndRoundTripDecrypt(t *testing.T) {
 
 		w.WriteHeader(http.StatusOK)
 		if done == len(buildMegaChunks(totalSize)) {
-			_, _ = w.Write([]byte("mock-skip-hash-handle"))
+			_, _ = w.Write([]byte("mock-zero-hash-handle"))
 		}
 	}))
 	defer srv.Close()
 
-	f := &Fs{directClient: srv.Client(), opt: Options{SkipUploadHashes: true}}
+	f := &Fs{directClient: srv.Client()}
 	info := object.NewStaticObjectInfo("fast.bin", time.Now(), int64(len(payload)), true, nil, nil)
 	uSrc := newUploadSource(bytes.NewReader(payload), info, Options{HashMemoryLimit: defaultHashMemoryLimit})
 	defer uSrc.Close()
@@ -240,9 +241,9 @@ func TestUploadMegaUL_SkipUploadHashesAndRoundTripDecrypt(t *testing.T) {
 		Status:   directUploadStatusReady,
 		Protocol: directUploadProtoMegaUL,
 		MegaUL:   &DirectUploadMegaUL{UploadURL: srv.URL + "/ul", ChunkSchedule: "mega_v1", MaxConcurrency: 4},
-	}, 4)
+	}, 4, nil)
 	require.NoError(t, err)
-	assert.Equal(t, "mock-skip-hash-handle", res.UlHandle)
+	assert.Equal(t, "mock-zero-hash-handle", res.UlHandle)
 	assert.Nil(t, hashes)
 
 	// Decrypt the uploaded ciphertext using returned FileKeyB64 and verify byte-for-byte equality + metaMAC!
@@ -300,7 +301,7 @@ func TestUploadMegaUL_ReadErrorCancelsCleanly(t *testing.T) {
 		Status:   directUploadStatusReady,
 		Protocol: directUploadProtoMegaUL,
 		MegaUL:   &DirectUploadMegaUL{UploadURL: srv.URL + "/ul", MaxConcurrency: 2},
-	}, 2)
+	}, 2, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "injected stream read error")
 }
@@ -414,7 +415,7 @@ func TestMegaUL_LiveAnonymous(t *testing.T) {
 		Status:   directUploadStatusReady,
 		Protocol: directUploadProtoMegaUL,
 		MegaUL:   &DirectUploadMegaUL{UploadURL: uOut.P, ChunkSchedule: "mega_v1", MaxConcurrency: 4},
-	}, 4)
+	}, 4, nil)
 	require.NoError(t, err)
 
 	// 4. Create transfer {a:"xn"}, attach {a:"xp"}, close {a:"xc"}

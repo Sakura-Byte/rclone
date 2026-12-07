@@ -96,15 +96,16 @@ type DirectUploadMegaUL struct {
 
 // DirectUploadPlan matches OpenList driver.DirectUploadPlan.
 type DirectUploadPlan struct {
-	Status        string                     `json:"status"`
-	SessionID     string                     `json:"session_id,omitempty"`
-	Protocol      string                     `json:"protocol,omitempty"`
-	ExpiresAt     *time.Time                 `json:"expires_at,omitempty"`
-	Probes        []DirectUploadProbeSpec    `json:"probes,omitempty"`
-	HTTPSingle    *DirectUploadHTTPSingle    `json:"http_single,omitempty"`
-	HTTPRange     *DirectUploadHTTPRange     `json:"http_range,omitempty"`
-	HTTPMultipart *DirectUploadHTTPMultipart `json:"http_multipart,omitempty"`
-	MegaUL        *DirectUploadMegaUL        `json:"mega_ul,omitempty"`
+	Status         string                     `json:"status"`
+	SessionID      string                     `json:"session_id,omitempty"`
+	Protocol       string                     `json:"protocol,omitempty"`
+	ExpiresAt      *time.Time                 `json:"expires_at,omitempty"`
+	Probes         []DirectUploadProbeSpec    `json:"probes,omitempty"`
+	CompleteHashes []string                   `json:"complete_hashes,omitempty"`
+	HTTPSingle     *DirectUploadHTTPSingle    `json:"http_single,omitempty"`
+	HTTPRange      *DirectUploadHTTPRange     `json:"http_range,omitempty"`
+	HTTPMultipart  *DirectUploadHTTPMultipart `json:"http_multipart,omitempty"`
+	MegaUL         *DirectUploadMegaUL        `json:"mega_ul,omitempty"`
 }
 
 // DirectUploadCompletedPart matches OpenList driver.DirectUploadCompletedPart.
@@ -307,7 +308,7 @@ func (f *Fs) tryLegacyV1DirectUpload(ctx context.Context, src *uploadSource, dst
 				ChunkSize: info.ChunkSize,
 				Headers:   info.Headers,
 			},
-		})
+		}, nil)
 	} else {
 		_, err = f.uploadHTTPSingle(ctx, src, DirectUploadPlan{
 			Status:   directUploadStatusReady,
@@ -317,7 +318,7 @@ func (f *Fs) tryLegacyV1DirectUpload(ctx context.Context, src *uploadSource, dst
 				UploadURL: info.UploadURL,
 				Headers:   info.Headers,
 			},
-		})
+		}, nil)
 	}
 	if err != nil {
 		return nil, err
@@ -393,19 +394,19 @@ func (f *Fs) directUpload(ctx context.Context, src *uploadSource, dstDir, fileNa
 	completeReq := directUploadCompleteReq{
 		SessionID: plan.SessionID,
 	}
-	var uploadErr error
+	var (
+		computedHashes map[string]string
+		uploadErr      error
+	)
 	switch plan.Protocol {
 	case directUploadProtoHTTPSingle:
-		completeReq.Hashes, uploadErr = f.uploadHTTPSingle(ctx, src, plan)
+		computedHashes, uploadErr = f.uploadHTTPSingle(ctx, src, plan, initReq.Hashes)
 	case directUploadProtoHTTPRange:
-		completeReq.Hashes, uploadErr = f.uploadHTTPRange(ctx, src, plan)
+		computedHashes, uploadErr = f.uploadHTTPRange(ctx, src, plan, initReq.Hashes)
 	case directUploadProtoHTTPMultipart:
-		completeReq.Parts, completeReq.Hashes, uploadErr = f.uploadHTTPMultipart(ctx, plan.SessionID, fileName, src, plan, f.opt.UploadConcurrency)
+		completeReq.Parts, computedHashes, uploadErr = f.uploadHTTPMultipart(ctx, plan.SessionID, fileName, src, plan, f.opt.UploadConcurrency, initReq.Hashes)
 	case directUploadProtoMegaUL:
-		completeReq.MegaResult, completeReq.Hashes, uploadErr = f.uploadMegaUL(ctx, src, plan, f.opt.UploadConcurrency)
-		if uploadErr == nil && len(completeReq.Hashes) == 0 && len(initReq.Hashes) > 0 {
-			completeReq.Hashes = initReq.Hashes
-		}
+		completeReq.MegaResult, computedHashes, uploadErr = f.uploadMegaUL(ctx, src, plan, f.opt.UploadConcurrency, initReq.Hashes)
 	default:
 		uploadErr = fmt.Errorf("unsupported direct upload protocol %q", plan.Protocol)
 	}
@@ -413,6 +414,7 @@ func (f *Fs) directUpload(ctx context.Context, src *uploadSource, dstDir, fileNa
 		f.abortDirectUploadBestEffort(ctx, plan.SessionID)
 		return nil, uploadErr
 	}
+	completeReq.Hashes = mergeHashes(initReq.Hashes, computedHashes)
 
 	var completedObj struct {
 		Name     string    `json:"name"`

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -67,7 +68,116 @@ func readLimitBody(r io.Reader) string {
 	return strings.TrimSpace(string(b))
 }
 
-func (f *Fs) uploadHTTPSingle(ctx context.Context, src *uploadSource, plan DirectUploadPlan) (map[string]string, error) {
+// uploadHashCollector computes ONLY the hash algorithms explicitly requested by
+// plan.CompleteHashes that are not already available from the source metadata.
+// When nothing is requested, it allocates zero hashers and performs zero work.
+type uploadHashCollector struct {
+	algos   []string
+	hashers []hash.Hash
+	writer  io.Writer
+}
+
+func newUploadHashCollector(want []string, known map[string]string) *uploadHashCollector {
+	c := &uploadHashCollector{}
+	if len(want) == 0 {
+		return c
+	}
+	seen := make(map[string]struct{}, len(want))
+	writers := make([]io.Writer, 0, len(want))
+	for _, raw := range want {
+		algo := strings.ToLower(strings.TrimSpace(raw))
+		if algo == "" {
+			continue
+		}
+		if _, dup := seen[algo]; dup {
+			continue
+		}
+		if known != nil && known[algo] != "" {
+			continue
+		}
+		var h hash.Hash
+		switch algo {
+		case "md5":
+			h = md5.New()
+		case "sha1":
+			h = sha1.New()
+		case "sha256":
+			h = sha256.New()
+		default:
+			continue
+		}
+		seen[algo] = struct{}{}
+		c.algos = append(c.algos, algo)
+		c.hashers = append(c.hashers, h)
+		writers = append(writers, h)
+	}
+	switch len(writers) {
+	case 0:
+		c.writer = nil
+	case 1:
+		c.writer = writers[0]
+	default:
+		c.writer = io.MultiWriter(writers...)
+	}
+	return c
+}
+
+func (c *uploadHashCollector) Write(p []byte) {
+	if c == nil || c.writer == nil || len(p) == 0 {
+		return
+	}
+	_, _ = c.writer.Write(p)
+}
+
+func (c *uploadHashCollector) TeeReader(r io.Reader) io.Reader {
+	if c == nil || c.writer == nil {
+		return r
+	}
+	return io.TeeReader(r, c.writer)
+}
+
+func (c *uploadHashCollector) Sums() map[string]string {
+	if c == nil || len(c.algos) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(c.algos))
+	for i, algo := range c.algos {
+		out[algo] = hex.EncodeToString(c.hashers[i].Sum(nil))
+	}
+	return out
+}
+
+func mergeHashes(known, computed map[string]string) map[string]string {
+	if len(known) == 0 {
+		return computed
+	}
+	if len(computed) == 0 {
+		out := make(map[string]string, len(known))
+		for k, v := range known {
+			if v != "" {
+				out[k] = v
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	out := make(map[string]string, len(known)+len(computed))
+	for k, v := range known {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	for k, v := range computed {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (f *Fs) uploadHTTPSingle(ctx context.Context, src *uploadSource, plan DirectUploadPlan, knownHashes map[string]string) (map[string]string, error) {
 	spec := plan.HTTPSingle
 	if spec == nil || spec.UploadURL == "" {
 		return nil, errors.New("missing http_single spec or upload_url")
@@ -81,15 +191,13 @@ func (f *Fs) uploadHTTPSingle(ctx context.Context, src *uploadSource, plan Direc
 		method = http.MethodPut
 	}
 
-	md5H := md5.New()
-	sha1H := sha1.New()
-	sha256H := sha256.New()
+	hc := newUploadHashCollector(plan.CompleteHashes, knownHashes)
 
 	var body io.Reader
 	if src.size == 0 {
 		body = http.NoBody
 	} else {
-		body = io.TeeReader(r, io.MultiWriter(md5H, sha1H, sha256H))
+		body = hc.TeeReader(r)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, spec.UploadURL, body)
@@ -112,11 +220,7 @@ func (f *Fs) uploadHTTPSingle(ctx context.Context, src *uploadSource, plan Direc
 	if !statusAccepted(resp.StatusCode, spec.AcceptStatuses, 200, 201, 202, 204) {
 		return nil, fmt.Errorf("http_single %s status=%d body=%s", method, resp.StatusCode, readLimitBody(resp.Body))
 	}
-	return map[string]string{
-		"md5":    hex.EncodeToString(md5H.Sum(nil)),
-		"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
-		"sha256": hex.EncodeToString(sha256H.Sum(nil)),
-	}, nil
+	return hc.Sums(), nil
 }
 
 func (f *Fs) queryHTTPRangeResume(ctx context.Context, spec *DirectUploadHTTPRange, totalSize int64) (confirmedEnd int64, finalized bool, ok bool) {
@@ -160,7 +264,7 @@ func (f *Fs) queryHTTPRangeResume(ctx context.Context, spec *DirectUploadHTTPRan
 	return end, false, true
 }
 
-func (f *Fs) uploadHTTPRange(ctx context.Context, src *uploadSource, plan DirectUploadPlan) (map[string]string, error) {
+func (f *Fs) uploadHTTPRange(ctx context.Context, src *uploadSource, plan DirectUploadPlan, knownHashes map[string]string) (map[string]string, error) {
 	spec := plan.HTTPRange
 	if spec == nil || spec.UploadURL == "" {
 		return nil, errors.New("missing http_range spec or upload_url")
@@ -178,9 +282,7 @@ func (f *Fs) uploadHTTPRange(ctx context.Context, src *uploadSource, plan Direct
 		chunkSize = 10 * 1024 * 1024
 	}
 
-	md5H := md5.New()
-	sha1H := sha1.New()
-	sha256H := sha256.New()
+	hc := newUploadHashCollector(plan.CompleteHashes, knownHashes)
 
 	if src.size == 0 {
 		req, err := http.NewRequestWithContext(ctx, method, spec.UploadURL, http.NoBody)
@@ -197,11 +299,7 @@ func (f *Fs) uploadHTTPRange(ctx context.Context, src *uploadSource, plan Direct
 		if !statusAccepted(resp.StatusCode, spec.AcceptStatuses, 200, 201, 202, 204, 308) {
 			return nil, fmt.Errorf("http_range empty upload status=%d body=%s", resp.StatusCode, readLimitBody(resp.Body))
 		}
-		return map[string]string{
-			"md5":    hex.EncodeToString(md5H.Sum(nil)),
-			"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
-			"sha256": hex.EncodeToString(sha256H.Sum(nil)),
-		}, nil
+		return hc.Sums(), nil
 	}
 
 	buf := make([]byte, chunkSize)
@@ -214,9 +312,7 @@ func (f *Fs) uploadHTTPRange(ctx context.Context, src *uploadSource, plan Direct
 		if _, err := io.ReadFull(r, chunk); err != nil {
 			return nil, fmt.Errorf("http_range read offset=%d len=%d: %w", offset, want, err)
 		}
-		_, _ = md5H.Write(chunk)
-		_, _ = sha1H.Write(chunk)
-		_, _ = sha256H.Write(chunk)
+		hc.Write(chunk)
 
 		var lastErr error
 		landed := false
@@ -282,11 +378,7 @@ func (f *Fs) uploadHTTPRange(ctx context.Context, src *uploadSource, plan Direct
 		offset += want
 	}
 
-	return map[string]string{
-		"md5":    hex.EncodeToString(md5H.Sum(nil)),
-		"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
-		"sha256": hex.EncodeToString(sha256H.Sum(nil)),
-	}, nil
+	return hc.Sums(), nil
 }
 
 func (f *Fs) fetchPartSpecs(ctx context.Context, sessionID string, partNumbers []int) ([]DirectUploadPartSpec, error) {
@@ -335,7 +427,7 @@ func buildMultipartPartBody(partSpec DirectUploadPartSpec, fileName string, data
 	return body.Bytes(), mw.FormDataContentType(), nil
 }
 
-func (f *Fs) uploadHTTPMultipart(ctx context.Context, sessionID, fileName string, src *uploadSource, plan DirectUploadPlan, concurrency int) ([]DirectUploadCompletedPart, map[string]string, error) {
+func (f *Fs) uploadHTTPMultipart(ctx context.Context, sessionID, fileName string, src *uploadSource, plan DirectUploadPlan, concurrency int, knownHashes map[string]string) ([]DirectUploadCompletedPart, map[string]string, error) {
 	spec := plan.HTTPMultipart
 	if spec == nil {
 		return nil, nil, errors.New("missing http_multipart spec in plan")
@@ -412,11 +504,6 @@ func (f *Fs) uploadHTTPMultipart(ctx context.Context, sessionID, fileName string
 
 	uploadOnePart := func(callCtx context.Context, partNum int, data []byte) (DirectUploadCompletedPart, error) {
 		var partMD5Hex string
-		if spec.NeedPartMD5 || true {
-			sum := md5.Sum(data)
-			partMD5Hex = hex.EncodeToString(sum[:])
-		}
-
 		var lastErr error
 		refreshedOnAuth := false
 		for attempt := 0; attempt < 4; attempt++ {
@@ -426,6 +513,10 @@ func (f *Fs) uploadHTTPMultipart(ctx context.Context, sessionID, fileName string
 			ps, err := getPartSpec(callCtx, partNum, false)
 			if err != nil {
 				return DirectUploadCompletedPart{}, err
+			}
+			if (spec.NeedPartMD5 || ps.FormMD5Field != "") && partMD5Hex == "" {
+				sum := md5.Sum(data)
+				partMD5Hex = hex.EncodeToString(sum[:])
 			}
 			method := strings.TrimSpace(ps.Method)
 			if method == "" {
@@ -519,16 +610,10 @@ func (f *Fs) uploadHTTPMultipart(ctx context.Context, sessionID, fileName string
 	if err != nil {
 		return nil, nil, err
 	}
-	md5H := md5.New()
-	sha1H := sha1.New()
-	sha256H := sha256.New()
+	hc := newUploadHashCollector(plan.CompleteHashes, knownHashes)
 
 	if totalParts == 0 {
-		return nil, map[string]string{
-			"md5":    hex.EncodeToString(md5H.Sum(nil)),
-			"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
-			"sha256": hex.EncodeToString(sha256H.Sum(nil)),
-		}, nil
+		return nil, hc.Sums(), nil
 	}
 
 	if concurrency <= 0 {
@@ -564,9 +649,7 @@ func (f *Fs) uploadHTTPMultipart(ctx context.Context, sessionID, fileName string
 				if _, err := io.ReadFull(r, partData); err != nil {
 					return nil, nil, fmt.Errorf("read multipart part %d: %w", partNum, err)
 				}
-				_, _ = md5H.Write(partData)
-				_, _ = sha1H.Write(partData)
-				_, _ = sha256H.Write(partData)
+				hc.Write(partData)
 			}
 			offset += want
 			res, err := uploadOnePart(ctx, partNum, partData)
@@ -602,9 +685,7 @@ func (f *Fs) uploadHTTPMultipart(ctx context.Context, sessionID, fileName string
 					_ = eg.Wait()
 					return nil, nil, fmt.Errorf("read multipart part %d: %w", partNum, err)
 				}
-				_, _ = md5H.Write(partData)
-				_, _ = sha1H.Write(partData)
-				_, _ = sha256H.Write(partData)
+				hc.Write(partData)
 			}
 			offset += want
 
@@ -627,9 +708,5 @@ func (f *Fs) uploadHTTPMultipart(ctx context.Context, sessionID, fileName string
 	sort.Slice(completed, func(i, j int) bool {
 		return completed[i].PartNumber < completed[j].PartNumber
 	})
-	return completed, map[string]string{
-		"md5":    hex.EncodeToString(md5H.Sum(nil)),
-		"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
-		"sha256": hex.EncodeToString(sha256H.Sum(nil)),
-	}, nil
+	return completed, hc.Sums(), nil
 }

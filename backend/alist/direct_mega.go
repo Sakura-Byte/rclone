@@ -5,13 +5,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/md5"
 	"crypto/rand"
-	"crypto/sha1"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -140,7 +136,7 @@ func condenseAndPackMegaKey(block cipher.Block, key16 [16]byte, nonce [8]byte, c
 	return base64.RawURLEncoding.EncodeToString(fileKey[:])
 }
 
-func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUploadPlan, concurrency int) (*DirectUploadMegaResult, map[string]string, error) {
+func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUploadPlan, concurrency int, knownHashes map[string]string) (*DirectUploadMegaResult, map[string]string, error) {
 	if plan.MegaUL == nil || plan.MegaUL.UploadURL == "" {
 		return nil, nil, errors.New("missing mega_ul upload_url in plan")
 	}
@@ -163,17 +159,7 @@ func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUpl
 	}
 
 	uploadURL := strings.TrimRight(plan.MegaUL.UploadURL, "/")
-	computeHashes := !f.opt.SkipUploadHashes
-	var (
-		md5H    = md5.New()
-		sha1H   = sha1.New()
-		sha256H = sha256.New()
-	)
-	if !computeHashes {
-		md5H = nil
-		sha1H = nil
-		sha256H = nil
-	}
+	hc := newUploadHashCollector(plan.CompleteHashes, knownHashes)
 
 	if src.size == 0 {
 		ulHandle, err := f.postMegaChunk(ctx, uploadURL+"/0", nil)
@@ -184,15 +170,7 @@ func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUpl
 			return nil, nil, errors.New("mega_ul returned empty upload handle for 0-byte file")
 		}
 		fileKeyB64 := condenseAndPackMegaKey(block, key16, nonce, nil)
-		var hashes map[string]string
-		if computeHashes {
-			hashes = map[string]string{
-				"md5":    hex.EncodeToString(md5H.Sum(nil)),
-				"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
-				"sha256": hex.EncodeToString(sha256H.Sum(nil)),
-			}
-		}
-		return &DirectUploadMegaResult{UlHandle: ulHandle, FileKeyB64: fileKeyB64}, hashes, nil
+		return &DirectUploadMegaResult{UlHandle: ulHandle, FileKeyB64: fileKeyB64}, hc.Sums(), nil
 	}
 
 	chunks := buildMegaChunks(src.size)
@@ -225,11 +203,7 @@ func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUpl
 			_ = eg.Wait()
 			return nil, nil, fmt.Errorf("read mega chunk %d (offset=%d size=%d): %w", c.index, c.offset, c.size, err)
 		}
-		if computeHashes {
-			_, _ = md5H.Write(plain)
-			_, _ = sha1H.Write(plain)
-			_, _ = sha256H.Write(plain)
-		}
+		hc.Write(plain)
 
 		chunk := c
 		eg.Go(func() error {
@@ -279,18 +253,10 @@ func (f *Fs) uploadMegaUL(ctx context.Context, src *uploadSource, plan DirectUpl
 	}
 
 	fileKeyB64 := condenseAndPackMegaKey(block, key16, nonce, chunkMACs)
-	var hashes map[string]string
-	if computeHashes {
-		hashes = map[string]string{
-			"md5":    hex.EncodeToString(md5H.Sum(nil)),
-			"sha1":   hex.EncodeToString(sha1H.Sum(nil)),
-			"sha256": hex.EncodeToString(sha256H.Sum(nil)),
-		}
-	}
 	return &DirectUploadMegaResult{
 		UlHandle:   ulHandle,
 		FileKeyB64: fileKeyB64,
-	}, hashes, nil
+	}, hc.Sums(), nil
 }
 
 func (f *Fs) postMegaChunk(ctx context.Context, chunkURL string, payload []byte) (string, error) {
