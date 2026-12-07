@@ -85,7 +85,7 @@
               quicktest: true
   
             - job_name: macos
-              os: macos-latest
+              os: macos-15
               go: '>=1.24.0-rc.1'
               gotags: 'cmount,noselfupdate'
               build_flags: '-include "^darwin/arm64" -cgo -macos-arch arm64 -cgo-cflags=-I/usr/local/include -cgo-ldflags=-L/usr/local/lib'
@@ -162,7 +162,7 @@
             brew update
             brew install --cask macfuse
             brew install git-annex git-annex-remote-rclone
-          if: matrix.os == 'macos-latest'
+          if: startsWith(matrix.os, 'macos-')
   
         - name: Install Libraries on Windows
           shell: powershell
