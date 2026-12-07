@@ -494,7 +494,66 @@ func (f *Fs) renewToken(ctx context.Context, failedToken string) error {
 	return f.login(ctx)
 }
 
+var errNonReplayableBody = errors.New("request body cannot be replayed on retry")
+
+// cloneRequestForAttempt creates a shallow clone of req with an independent
+// Header map and, whenever req.GetBody is available, a freshly reset Body so
+// retries never send an already-drained reader.
+func cloneRequestForAttempt(req *http.Request, attempt int) (*http.Request, error) {
+	clone := req.Clone(req.Context())
+	if req.Body == nil || req.Body == http.NoBody {
+		return clone, nil
+	}
+	if req.GetBody != nil {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, fmt.Errorf("reset request body: %w", err)
+		}
+		clone.Body = body
+		return clone, nil
+	}
+	if attempt == 0 {
+		return clone, nil
+	}
+	return nil, errNonReplayableBody
+}
+
+func (f *Fs) doRequestWithPacer(req *http.Request, clientFunc func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	var resp *http.Response
+	attempt := 0
+	canRetryBody := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+	err := f.pacer.Call(func() (bool, error) {
+		attemptReq, cloneErr := cloneRequestForAttempt(req, attempt)
+		attempt++
+		if cloneErr != nil {
+			return false, cloneErr
+		}
+		r, reqErr := clientFunc(attemptReq)
+		retry, retryErr := shouldRetry(req.Context(), r, reqErr)
+		if retryErr != nil {
+			if r != nil && r.Body != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
+				_ = r.Body.Close()
+			}
+			if !canRetryBody {
+				return false, retryErr
+			}
+			return retry, retryErr
+		}
+		resp = r
+		return false, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
 func (f *Fs) doCFRequest(req *http.Request) (*http.Response, error) {
+	return f.doCFRequestAttempt(req, false)
+}
+
+func (f *Fs) doCFRequestAttempt(req *http.Request, retried bool) (*http.Response, error) {
 	// If the request URL host is the same as our API host, add the token (if available).
 	apiBase, err := url.Parse(f.opt.URL)
 	if err == nil && req.URL.Host == apiBase.Host && !strings.HasSuffix(req.URL.Path, apiLogin) {
@@ -526,7 +585,6 @@ func (f *Fs) doCFRequest(req *http.Request) (*http.Response, error) {
 	}
 
 	// Choose the appropriate HTTP client.
-	apiBase, err = url.Parse(f.opt.URL)
 	var clientFunc func(*http.Request) (*http.Response, error)
 	if err == nil && req.URL.Host == apiBase.Host {
 		clientFunc = f.srv.Do
@@ -534,13 +592,8 @@ func (f *Fs) doCFRequest(req *http.Request) (*http.Response, error) {
 		clientFunc = f.httpClient.Do
 	}
 
-	// Perform the request with pacer
-	var resp *http.Response
-	err = f.pacer.Call(func() (bool, error) {
-		var err error
-		resp, err = clientFunc(req)
-		return shouldRetry(resp, err)
-	})
+	// Perform the request with pacer, resetting replayable request bodies per attempt.
+	resp, err := f.doRequestWithPacer(req, clientFunc)
 	if err != nil {
 		return nil, err
 	}
@@ -553,24 +606,20 @@ func (f *Fs) doCFRequest(req *http.Request) (*http.Response, error) {
 	_ = resp.Body.Close()
 
 	// Check for a Cloudflare challenge page.
-	if resp.StatusCode == 403 {
-		if f.opt.CfServer != "" {
+	if resp.StatusCode == http.StatusForbidden && f.opt.CfServer != "" && !retried {
+		if req.Body == nil || req.Body == http.NoBody || req.GetBody != nil {
 			f.cfMu.Lock()
 			if err := f.fetchCloudflare(req.Context(), req.URL.String()); err != nil {
 				f.cfMu.Unlock()
 				return nil, fmt.Errorf("failed to refresh CF cookies on 403: %w", err)
 			}
 			f.cfMu.Unlock()
-			// Recreate the request (for GET requests no body is required).
-			newReq, err := http.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), nil)
+			newReq, err := cloneRequestForAttempt(req, 1)
 			if err != nil {
 				return nil, err
 			}
-			// Copy headers.
-			for k, v := range req.Header {
-				newReq.Header[k] = v
-			}
-			return f.doCFRequest(newReq)
+			newReq.Header.Del("Cookie")
+			return f.doCFRequestAttempt(newReq, true)
 		}
 	}
 
@@ -578,12 +627,16 @@ func (f *Fs) doCFRequest(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// shouldRetry returns true if err != nil or the HTTP status code is 429 or 5xx.
-func shouldRetry(resp *http.Response, err error) (bool, error) {
+// shouldRetry returns true if err != nil (excluding context cancellation/deadline)
+// or the HTTP status code is 429 or 5xx.
+func shouldRetry(ctx context.Context, resp *http.Response, err error) (bool, error) {
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil) {
+			return false, err
+		}
 		return true, err
 	}
-	if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return true, fmt.Errorf("got status code %d", resp.StatusCode)
 	}
 	return false, nil
@@ -627,51 +680,43 @@ func (f *Fs) doCFRequestStreamAttempt(req *http.Request, retried bool) (*http.Re
 	}
 	// Choose the appropriate HTTP client.
 	var clientFunc func(*http.Request) (*http.Response, error)
-	apiBase, err = url.Parse(f.opt.URL)
 	if err == nil && req.URL.Host == apiBase.Host {
 		clientFunc = f.srv.Do
 	} else {
 		clientFunc = f.httpClient.Do
 	}
 
-	// Issue the request using pacer.
-	var resp *http.Response
-	err = f.pacer.Call(func() (bool, error) {
-		var err error
-		resp, err = clientFunc(req)
-		return shouldRetry(resp, err)
-	})
+	// Issue the request using pacer, resetting replayable request bodies per attempt.
+	resp, err := f.doRequestWithPacer(req, clientFunc)
 	if err != nil {
 		return nil, err
 	}
 
 	// If we get a Cloudflare challenge (HTTP 403), force a refresh once.
-	if resp.StatusCode == 403 && f.opt.CfServer != "" && !retried {
-		// Read the body (since it's expected to be a challenge page and is small)
-		_, err := io.ReadAll(resp.Body)
-		if err != nil {
+	if resp.StatusCode == http.StatusForbidden && f.opt.CfServer != "" && !retried {
+		if req.Body == nil || req.Body == http.NoBody || req.GetBody != nil {
+			// Read the body (since it's expected to be a challenge page and is small)
+			_, err := io.ReadAll(resp.Body)
+			if err != nil {
+				_ = resp.Body.Close()
+				return nil, err
+			}
 			_ = resp.Body.Close()
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		// Refresh CF cookies.
-		f.cfMu.Lock()
-		if err := f.fetchCloudflare(req.Context(), req.URL.String()); err != nil {
+			// Refresh CF cookies.
+			f.cfMu.Lock()
+			if err := f.fetchCloudflare(req.Context(), req.URL.String()); err != nil {
+				f.cfMu.Unlock()
+				return nil, fmt.Errorf("failed to refresh CF cookies on 403: %w", err)
+			}
 			f.cfMu.Unlock()
-			return nil, fmt.Errorf("failed to refresh CF cookies on 403: %w", err)
+			newReq, err := cloneRequestForAttempt(req, 1)
+			if err != nil {
+				return nil, err
+			}
+			newReq.Header.Del("Cookie")
+			// Retry using streaming.
+			return f.doCFRequestStreamAttempt(newReq, true)
 		}
-		f.cfMu.Unlock()
-		// Recreate the request.
-		newReq, err := http.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), nil)
-		if err != nil {
-			return nil, err
-		}
-		// Copy headers.
-		for k, v := range req.Header {
-			newReq.Header[k] = v
-		}
-		// Retry using streaming.
-		return f.doCFRequestStreamAttempt(newReq, true)
 	}
 
 	// No buffering: return the response as-is so that the caller can stream the body.
@@ -691,7 +736,7 @@ func (f *Fs) doCFRequestMustAttempt(ctx context.Context, method, endpoint string
 		if err != nil {
 			return err
 		}
-		reqBody = bytes.NewBuffer(jsonData)
+		reqBody = bytes.NewReader(jsonData)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, f.opt.URL+endpoint, reqBody)
 	if err != nil {

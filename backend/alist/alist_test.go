@@ -1,6 +1,7 @@
 package alist
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -671,4 +672,113 @@ func TestEncodingDefaultLtGtAndSpaces(t *testing.T) {
 	_, err = fRaw.Put(t.Context(), strings.NewReader("abc"), rawInfo)
 	require.NoError(t, err)
 	assert.Equal(t, "/transferit/ASMR Record/dir/[【 ASMR ／ 耳舐め 】].mp4", gotServerPutPath)
+}
+
+func TestDoCFRequestReplaysBodyOnRetry(t *testing.T) {
+	var attempts atomic.Int32
+	var receivedPaths []string
+	var mu sync.Mutex
+
+	f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == apiMe {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"username": "u"}})
+			return
+		}
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, apiList, r.URL.Path)
+
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.NotEmpty(t, raw, "retry must send full JSON body instead of drained 0-byte body")
+
+		var req map[string]any
+		require.NoError(t, json.Unmarshal(raw, &req))
+		mu.Lock()
+		receivedPaths = append(receivedPaths, fmt.Sprint(req["path"]))
+		mu.Unlock()
+
+		n := attempts.Add(1)
+		switch n {
+		case 1:
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"code":429,"message":"rate limited"}`))
+			return
+		case 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":503,"message":"temporary error"}`))
+			return
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{
+					"content": []map[string]any{
+						{"name": "ok.mp4", "size": 42, "is_dir": false},
+					},
+					"total": 1,
+				},
+			})
+		}
+	}, nil)
+
+	entries, err := f.List(t.Context(), "Youtube放送/❁歌ってみた❁")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "Youtube放送/❁歌ってみた❁/ok.mp4", entries[0].Remote())
+	assert.Equal(t, int32(3), attempts.Load())
+	assert.Equal(t, []string{
+		"/Youtube放送/❁歌ってみた❁",
+		"/Youtube放送/❁歌ってみた❁",
+		"/Youtube放送/❁歌ってみた❁",
+	}, receivedPaths)
+}
+
+func TestDoCFRequestNonReplayableBodyDoesNotCorruptRetry(t *testing.T) {
+	var attempts atomic.Int32
+	f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == apiMe {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"username": "u"}})
+			return
+		}
+		attempts.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("slow down"))
+	}, nil)
+
+	// Wrap a reader so http.NewRequestWithContext cannot synthesize GetBody.
+	oneShot := struct{ io.Reader }{strings.NewReader(`{"path":"/a"}`)}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, f.opt.URL+apiList, oneShot)
+	require.NoError(t, err)
+	req.ContentLength = int64(len(`{"path":"/a"}`))
+	require.Nil(t, req.GetBody)
+
+	resp, err := f.doCFRequest(req)
+	require.Nil(t, resp)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "got status code 429")
+	assert.NotContains(t, err.Error(), "ContentLength")
+	assert.Equal(t, int32(1), attempts.Load())
+}
+
+func TestDoCFRequestDoesNotRetryCanceledContext(t *testing.T) {
+	var attempts atomic.Int32
+	f := newMockOpenListFs(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == apiMe {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"username": "u"}})
+			return
+		}
+		attempts.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.opt.URL+apiList, strings.NewReader(`{"path":"/"}`))
+	require.NoError(t, err)
+
+	resp, err := f.doCFRequest(req)
+	require.Nil(t, resp)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(0), attempts.Load())
 }
