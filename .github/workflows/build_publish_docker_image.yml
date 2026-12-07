@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   build-image:
-    if: inputs.manual || (github.repository == 'rclone/rclone' && github.event_name != 'pull_request')
+    if: inputs.manual || (github.repository == 'Sakura-Byte/rclone' && startsWith(github.ref, 'refs/tags/'))
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -32,13 +32,7 @@ jobs:
         include:
           - platform: linux/amd64
             runs-on: ubuntu-24.04
-          - platform: linux/386
-            runs-on: ubuntu-24.04
           - platform: linux/arm64
-            runs-on: ubuntu-24.04-arm
-          - platform: linux/arm/v7
-            runs-on: ubuntu-24.04-arm
-          - platform: linux/arm/v6
             runs-on: ubuntu-24.04-arm
 
     name: Build Docker Image for ${{ matrix.platform }}
@@ -111,9 +105,9 @@ jobs:
           images: |
             ghcr.io/${{ env.REPO_NAME }}
           labels: |
-            org.opencontainers.image.url=https://github.com/rclone/rclone/pkgs/container/rclone
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}/pkgs/container/rclone
             org.opencontainers.image.vendor=${{ github.repository_owner }}
-            org.opencontainers.image.authors=rclone <https://github.com/rclone>
+            org.opencontainers.image.authors=${{ github.repository_owner }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           tags: |
@@ -123,7 +117,8 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=beta,enable={{is_default_branch}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Setup QEMU
         uses: docker/setup-qemu-action@v4
@@ -219,12 +214,11 @@ jobs:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: index
         with:
           images: |
-            ${{ env.REPO_NAME }}
             ghcr.io/${{ env.REPO_NAME }}
           labels: |
-            org.opencontainers.image.url=https://github.com/rclone/rclone/pkgs/container/rclone
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}/pkgs/container/rclone
             org.opencontainers.image.vendor=${{ github.repository_owner }}
-            org.opencontainers.image.authors=rclone <https://github.com/rclone>
+            org.opencontainers.image.authors=${{ github.repository_owner }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           tags: |
@@ -234,7 +228,8 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=beta,enable={{is_default_branch}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Extract Tags
         shell: python
@@ -267,12 +262,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -293,6 +282,5 @@ jobs:
 
       - name: Inspect and Run Multi-Platform Image
         run: |
-          docker buildx imagetools inspect --raw ${{ env.REPO_NAME }}:${{ steps.meta.outputs.version }}
           docker buildx imagetools inspect --raw ghcr.io/${{ env.REPO_NAME }}:${{ steps.meta.outputs.version }}
           docker run --rm ghcr.io/${{ env.REPO_NAME }}:${{ steps.meta.outputs.version }} version
