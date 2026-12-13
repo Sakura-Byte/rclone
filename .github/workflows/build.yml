@@ -248,6 +248,7 @@
           with:
             name: ${{ matrix.job_name }}
             if-no-files-found: ignore
+            retention-days: 1 # only handed to upload-release in this run
             path: |
               build/
         - 
@@ -257,6 +258,7 @@
           with:
             name: ${{ matrix.job_name }}
             if-no-files-found: ignore
+            retention-days: 7
             path: |
               build/*amd64.zip
               build/*arm64.zip
